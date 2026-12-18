@@ -2,6 +2,11 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v0.5.1 — 2026-12-18
+
+- Canonicalized reads before sanitizing ambiguous N/IUPAC bases so reverse-complement invariance holds across FASTQ, BAM (`0x10`), and external-memory loading and Trio hap-mer counting skips `N`-spanning 31-mers (#2, @birnayt).
+- Validated paired `--reads2`, parental files, `.yak` inputs, and incompatible flags during streaming peek (fixing silent exit-0 on empty inputs and asymmetric `-1`/`-2` mate-length routing; #3, @birnayt).
+
 ## v0.5.0 — 2026-12-17
 
 - **External-memory sharded WGS engine (`--external-mem`):** 64-shard 2-bit streaming store with optional parental `.yak` trio databases (`--hap1-yak`/`--hap2-yak`, `--primary`, `--hap1`/`--hap2`), selected explicitly via `--external-mem`, `--hap1-yak`/`--hap2-yak`, or comma-separated multi-file `--reads` (no automatic size switch; pass `--external-mem` for large single-file HiFi sets and concatenate multi-file ONT runs for the in-memory engine). Validated for HiFi long reads; BAM inputs and mixed short/long multi-file lists fail cleanly with exit code 2.
