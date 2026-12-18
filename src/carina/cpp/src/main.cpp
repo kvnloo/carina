@@ -55,6 +55,74 @@ static std::vector<std::string> split_read_paths(const std::vector<std::string>&
     return out;
 }
 
+struct PeekFileResult {
+    bool ok = false;
+    bool is_bam = false;
+    size_t n_seen = 0;
+    bool has_long = false;
+};
+
+static PeekFileResult peek_seq_file(const std::string& rp, size_t geom_span_bp) {
+    PeekFileResult res;
+    if (is_bam_file(rp)) {
+        res.is_bam = true;
+        res.ok = peek_bam_zlib(rp, geom_span_bp, res.n_seen, res.has_long);
+        return res;
+    }
+    gzFile gz = gzopen(rp.c_str(), "rb");
+    if (!gz) return res;
+    gzbuffer(gz, 1 << 20);
+    std::vector<char> buf(65536);
+    std::string line, seq, plus, qual;
+    bool file_has_long = false;
+    size_t file_seen = 0;
+    while (gz_readline(gz, line, buf)) {
+        if (line.empty()) continue;
+        if (line[0] == '@') {
+            if (!gz_readline(gz, seq, buf)) break;
+            if (!gz_readline(gz, plus, buf)) break;
+            if (!gz_readline(gz, qual, buf)) break;
+            if (seq.empty()) continue;
+            ++file_seen;
+            if (seq.size() >= geom_span_bp) {
+                file_has_long = true;
+                break;
+            }
+        } else if (line[0] == '>') {
+            size_t slen = 0;
+            while (gz_readline(gz, line, buf)) {
+                if (line.empty()) continue;
+                if (line[0] == '>') {
+                    if (slen > 0) {
+                        ++file_seen;
+                        if (slen >= geom_span_bp) { file_has_long = true; break; }
+                    }
+                    slen = 0;
+                } else {
+                    slen += line.size();
+                }
+            }
+            if (!file_has_long && slen > 0) {
+                ++file_seen;
+                if (slen >= geom_span_bp) file_has_long = true;
+            }
+            break;
+        } else {
+            gzclose(gz);
+            return res;
+        }
+    }
+    int gz_err = Z_OK;
+    gzerror(gz, &gz_err);
+    bool eof_bad = !file_has_long && (gzeof(gz) == 0 || (gz_err != Z_OK && gz_err != Z_STREAM_END));
+    int cl = gzclose(gz);
+    if (eof_bad || (!file_has_long && cl != Z_OK)) return res;
+    res.ok = true;
+    res.n_seen = file_seen;
+    res.has_long = file_has_long;
+    return res;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> fq1_list;
     std::string fq2, out_fa, out_gfa, out_stats;
@@ -106,16 +174,35 @@ int main(int argc, char** argv) {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     };
 
-    // 0. Fast O(1)-RAM streaming geometric span & quality peek across ALL input files
+    // 0. Validate incompatible CLI option combinations before streaming peek
+    const bool has_raw_parents = (!maternal_fq.empty() || !paternal_fq.empty());
+    const bool use_ext_mem = force_ext_mem
+                          || (!hap1_yak.empty() && !hap2_yak.empty())
+                          || (read_paths.size() > 1);
+    if (use_ext_mem && has_raw_parents) {
+        std::cerr << "[ERROR] Cannot combine --maternal/--paternal with --external-mem or --hap1-yak/--hap2-yak.\n";
+        return 2;
+    }
+    if (use_ext_mem && !fq2.empty()) {
+        std::cerr << "[ERROR] --reads2 is not supported with the external-memory/Trio long-read engine.\n";
+        return 2;
+    }
+    if (!use_ext_mem && !out_primary.empty()) {
+        std::cerr << "[ERROR] --primary requires the external-memory long-read engine (--external-mem).\n";
+        return 2;
+    }
+
+    // 1. Fast O(1)-RAM streaming geometric span & quality peek across ALL input files
     //    (supports FASTQ/FASTA/.gz and native BGZF BAM/uBAM with record-geometry validation)
     constexpr size_t GEOM_SPAN_BP = 605;
     bool any_bam = false;
     for (const auto& rp : read_paths) {
         if (is_bam_file(rp)) { any_bam = true; break; }
     }
-    if (any_bam && (force_ext_mem || !hap1_yak.empty() || read_paths.size() > 1)) {
+    if (!any_bam && !fq2.empty() && is_bam_file(fq2)) any_bam = true;
+    if (any_bam && (use_ext_mem || !fq2.empty())) {
         std::cerr << "[ERROR] BAM/uBAM input is only supported by the in-memory engine "
-                     "(single --reads file without --external-mem or --hap1-yak/--hap2-yak).\n";
+                     "(single --reads file without --reads2, --external-mem, or --hap1-yak/--hap2-yak).\n";
         return 2;
     }
 
@@ -125,69 +212,33 @@ int main(int argc, char** argv) {
     std::string first_short_file;
     size_t peek_count = 0;
 
-    if (input_is_bam) {
-        bool has_long = false;
-        if (!peek_bam_zlib(fq1, GEOM_SPAN_BP, peek_count, has_long)) {
-            std::cerr << "[ERROR] Corrupt or truncated BAM input: " << fq1 << "\n";
+    for (const auto& rp : read_paths) {
+        PeekFileResult pr = peek_seq_file(rp, GEOM_SPAN_BP);
+        if (!pr.ok) {
+            std::cerr << "[ERROR] Cannot open or corrupt/truncated input: " << rp << "\n";
             return 2;
         }
-        if (has_long) all_short_geom = false;
-    } else {
-        for (const auto& rp : read_paths) {
-            gzFile gz = gzopen(rp.c_str(), "rb");
-            if (!gz) {
-                std::cerr << "[ERROR] Cannot open input file: " << rp << "\n";
-                return 2;
-            }
-            gzbuffer(gz, 1 << 20);
-            std::vector<char> buf(65536);
-            std::string line, seq, plus, qual;
-            bool file_has_long = false;
-            size_t file_seen = 0;
-            while (gz_readline(gz, line, buf)) {
-                if (line.empty()) continue;
-                if (line[0] == '@') {
-                    if (!gz_readline(gz, seq, buf)) break;
-                    if (!gz_readline(gz, plus, buf)) break;
-                    if (!gz_readline(gz, qual, buf)) break;
-                    ++file_seen;
-                    if (seq.size() >= GEOM_SPAN_BP) {
-                        file_has_long = true;
-                        break;
-                    }
-                } else if (line[0] == '>') {
-                    size_t slen = 0;
-                    while (gz_readline(gz, line, buf)) {
-                        if (line.empty()) continue;
-                        if (line[0] == '>') {
-                            ++file_seen;
-                            if (slen >= GEOM_SPAN_BP) { file_has_long = true; break; }
-                            slen = 0;
-                        } else {
-                            slen += line.size();
-                        }
-                    }
-                    if (!file_has_long && slen > 0) {
-                        ++file_seen;
-                        if (slen >= GEOM_SPAN_BP) file_has_long = true;
-                    }
-                    break;
-                }
-            }
-            int gz_err = Z_OK; gzerror(gz, &gz_err);
-            bool eof_bad = !file_has_long && (gzeof(gz) == 0 || (gz_err != Z_OK && gz_err != Z_STREAM_END));
-            int cl = gzclose(gz);
-            if (eof_bad || (!file_has_long && cl != Z_OK)) {
-                std::cerr << "[ERROR] Corrupt or truncated input: " << rp << "\n";
-                return 2;
-            }
-            peek_count += file_seen;
-            if (file_has_long) {
-                all_short_geom = false;
-            } else if (file_seen > 0) {
-                any_file_short_only = true;
-                if (first_short_file.empty()) first_short_file = rp;
-            }
+        peek_count += pr.n_seen;
+        if (pr.has_long) {
+            all_short_geom = false;
+        } else if (pr.n_seen > 0) {
+            any_file_short_only = true;
+            if (first_short_file.empty()) first_short_file = rp;
+        }
+    }
+    if (!fq2.empty()) {
+        PeekFileResult pr2 = peek_seq_file(fq2, GEOM_SPAN_BP);
+        if (!pr2.ok) {
+            std::cerr << "[ERROR] Cannot open or corrupt/truncated paired-end input: " << fq2 << "\n";
+            return 2;
+        }
+        if (pr2.has_long) {
+            all_short_geom = false;
+        }
+        if ((peek_count == 0) != (pr2.n_seen == 0)) {
+            std::cerr << "[ERROR] Paired-end input mismatch: one of --reads / --reads2 is empty "
+                         "while the other is non-empty.\n";
+            return 2;
         }
     }
     if (read_paths.size() > 1 && any_file_short_only) {
@@ -196,6 +247,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (peek_count == 0) {
+        if (!maternal_fq.empty()) {
+            PeekFileResult mp = peek_seq_file(maternal_fq, GEOM_SPAN_BP);
+            if (!mp.ok || mp.n_seen == 0) {
+                std::cerr << "[ERROR] Cannot open, parse, or empty maternal input: " << maternal_fq << "\n";
+                return 2;
+            }
+        }
+        if (!paternal_fq.empty()) {
+            PeekFileResult pp = peek_seq_file(paternal_fq, GEOM_SPAN_BP);
+            if (!pp.ok || pp.n_seen == 0) {
+                std::cerr << "[ERROR] Cannot open, parse, or empty paternal input: " << paternal_fq << "\n";
+                return 2;
+            }
+        }
+        if (!hap1_yak.empty() && !hap2_yak.empty()) {
+            carina_ext::TrioYakFilter trio;
+            if (!trio.load_trio_yaks(hap1_yak, hap2_yak)) {
+                return 2;
+            }
+        }
         std::ofstream ofs(out_fa);
         if (!ofs.good()) return 2;
         if (!out_primary.empty()) { std::ofstream pfs(out_primary); if (!pfs.good()) return 2; }
@@ -255,20 +326,7 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Branch 2A: External-Memory Sharded Long-Read Engine
     // -------------------------------------------------------------------------
-    const bool has_raw_parents = (!maternal_fq.empty() || !paternal_fq.empty());
-    const bool use_ext_mem = force_ext_mem
-                          || (!hap1_yak.empty() && !hap2_yak.empty())
-                          || (read_paths.size() > 1);
-
-    if (use_ext_mem && has_raw_parents) {
-        std::cerr << "[ERROR] Cannot combine --maternal/--paternal with --external-mem or --hap1-yak/--hap2-yak.\n";
-        return 2;
-    }
     if (use_ext_mem) {
-        if (!fq2.empty()) {
-            std::cerr << "[ERROR] --reads2 is not supported with the external-memory/Trio long-read engine.\n";
-            return 2;
-        }
         bool created_tmp = false;
         if (tmp_dir.empty()) {
             tmp_dir = out_fa + ".carina_tmp." + std::to_string((long)::getpid());

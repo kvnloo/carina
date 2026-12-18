@@ -1291,3 +1291,81 @@ def test_ambiguous_n_iupac_reverse_complement_bit_exact_invariance(tmp_path: Pat
         capture_output=True, text=True,
     )
     assert p_ext_n.returncode == 2
+
+
+def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
+    """Validate --reads2 peek symmetry, empty-vs-nonempty PE rejection, and empty-proband secondary-input checks."""
+    import gzip
+
+    core = str(CarinaAssembler(threads=2).core_bin)
+    rng = np.random.default_rng(60603)
+    genome = _rand_dna(rng, 25000)
+
+    empty_fq = tmp_path / "empty.fq"
+    empty_fq.write_text("", encoding="utf-8")
+    missing_fq = tmp_path / "does_not_exist.fq"
+    bad_gz = tmp_path / "corrupt.fq.gz"
+    bad_gz.write_bytes(gzip.compress(b"@r0\n" + b"ACGT" * 50 + b"\n+\n" + b"I" * 200 + b"\n")[:15])
+    bad_y1, bad_y2 = tmp_path / "bad1.yak", tmp_path / "bad2.yak"
+    bad_y1.write_bytes(b"NOT_A_YAK")
+    bad_y2.write_bytes(b"NOT_A_YAK")
+    garbage_txt = tmp_path / "not_fastq.txt"
+    garbage_txt.write_text("NOT_A_FASTQ_OR_FASTA_FILE\n", encoding="utf-8")
+    import struct, zlib
+    bam_raw = bytearray(b"BAM\x01" + struct.pack("<I", 0) + struct.pack("<i", 0))
+    def _bgzf(raw: bytes) -> bytes:
+        c = zlib.compressobj(6, zlib.DEFLATED, -15)
+        cd = c.compress(raw) + c.flush()
+        return (
+            struct.pack("<BBBBIBBHBBHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(cd) + 25)
+            + cd
+            + struct.pack("<II", zlib.crc32(raw) & 0xFFFFFFFF, len(raw))
+        )
+    long_bam = tmp_path / "empty_valid.bam"
+    long_bam.write_bytes(_bgzf(bytes(bam_raw)) + _bgzf(b""))
+
+    short_reads = [(f"s{i}", genome[(i * 150) % 15000 : (i * 150) % 15000 + 150], "I" * 150) for i in range(120)]
+    long_reads = [(f"l{i}", genome[(i * 120) % 14000 : (i * 120) % 14000 + 1500], "I" * 1500) for i in range(120)]
+    short_fq = tmp_path / "short.fq"
+    long_fq = tmp_path / "long.fq"
+    _write_fq(short_fq, short_reads)
+    _write_fq(long_fq, long_reads)
+
+    # 1. Empty --reads must still validate --reads2, --maternal/--paternal, --hap1/2-yak, and incompatible flags
+    bad_cmds = [
+        [core, "-1", str(empty_fq), "-2", str(missing_fq), "-o", str(tmp_path / "b1.fa")],
+        [core, "-1", str(empty_fq), "-2", str(short_fq), "-o", str(tmp_path / "b2.fa")],
+        [core, "-1", str(short_fq), "-2", str(empty_fq), "-o", str(tmp_path / "b3.fa")],
+        [core, "-1", str(empty_fq), "-2", str(bad_gz), "-o", str(tmp_path / "b4.fa")],
+        [core, "-1", str(empty_fq), "--maternal", str(missing_fq), "-o", str(tmp_path / "b5.fa")],
+        [core, "-1", str(empty_fq), "--maternal", str(empty_fq), "-o", str(tmp_path / "b6.fa")],
+        [core, "-1", str(empty_fq), "--paternal", str(bad_gz), "-o", str(tmp_path / "b7.fa")],
+        [core, "-1", str(empty_fq), "--hap1-yak", str(bad_y1), "--hap2-yak", str(bad_y2), "-o", str(tmp_path / "b8.fa")],
+        [core, "-1", str(empty_fq), "--primary", str(tmp_path / "b9.pri.fa"), "-o", str(tmp_path / "b9.fa")],
+        [core, "-1", str(empty_fq), "-2", str(empty_fq), "--external-mem", "-o", str(tmp_path / "b10.fa")],
+        [core, "-1", str(empty_fq), "--maternal", str(long_fq), "--external-mem", "-o", str(tmp_path / "b11.fa")],
+        [core, "-1", str(garbage_txt), "-o", str(tmp_path / "b12.fa")],
+        [core, "-1", str(empty_fq), "-2", str(garbage_txt), "-o", str(tmp_path / "b13.fa")],
+        [core, "-1", str(long_bam), "-2", str(short_fq), "-o", str(tmp_path / "b14.fa")],
+        [core, "-1", str(long_bam), "--hap1-yak", str(bad_y1), "-o", str(tmp_path / "b15.fa")],
+        [core, "-1", str(long_fq), "--primary", str(tmp_path / "b16.pri.fa"), "-o", str(tmp_path / "b16.fa")],
+    ]
+    for cmd in bad_cmds:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        assert proc.returncode == 2, f"Expected exit 2 for {cmd}, got {proc.returncode}: {proc.stderr}"
+
+    # 2. Symmetric opposite valid empty-input controls still exit 0 cleanly with 0 contigs
+    r_pe_empty = assemble(empty_fq, tmp_path / "ok_pe_empty.fa", reads2=empty_fq, threads=2)
+    assert r_pe_empty.n_contigs == 0 and r_pe_empty.total_bp == 0
+    r_mat_empty = assemble(empty_fq, tmp_path / "ok_mat_empty.fa", maternal=long_fq, threads=2)
+    assert r_mat_empty.n_contigs == 0 and r_mat_empty.total_bp == 0
+
+    # 3. Asymmetric paired-end lengths (-1 short -2 long vs -1 long -2 short) route identically and are bit-exact
+    r_sl = assemble(short_fq, tmp_path / "asym_sl.fa", reads2=long_fq, threads=4)
+    r_ls = assemble(long_fq, tmp_path / "asym_ls.fa", reads2=short_fq, threads=4)
+    assert r_sl.mode == r_ls.mode == "unified_ec_phased_graph_poa"
+    assert r_sl.n_contigs >= 1 and r_sl.total_bp > 0
+    assert (
+        hashlib.sha256((tmp_path / "asym_sl.fa").read_bytes()).hexdigest()
+        == hashlib.sha256((tmp_path / "asym_ls.fa").read_bytes()).hexdigest()
+    )
