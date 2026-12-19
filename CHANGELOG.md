@@ -2,6 +2,11 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v0.6.1 (2026-12-19)
+
+- Built `carina_core` with `-fPIE -pie` (`ET_DYN`) on Linux so `auditwheel`/`patchelf` repair cannot emit a non-PIE `ET_EXEC` executable vulnerable to `PT_DYNAMIC`/read-only page overlap on glibc 2.39+.
+- Strengthened `CIBW_TEST_COMMAND` in `.github/workflows/publish.yml` to verify `ET_DYN` (Linux) and execute `carina_core --help` (asserting no fatal signal) before publishing wheels to PyPI.
+
 ## v0.6.0 — 2026-12-19
 
 - **External-memory diploid assembly & polishing upgrade (`carina_ext_ec_ovl.hpp`, `carina_ext_graph.hpp`, `carina_ext_store.hpp`):** strict dominance over v0.5.0 across every human HiFi scale with zero in-memory regressions against v0.5.1.

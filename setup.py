@@ -26,6 +26,8 @@ class BuildCarinaCore(_build_py):
         if not cxx:
             raise RuntimeError("A C++20 compiler (g++ or clang++) is required to build carina-asm wheels.")
         cmd = [cxx, "-O3", "-std=c++20", f"-I{inc_dir}"]
+        if sys.platform.startswith("linux"):
+            cmd.extend(["-fPIE", "-pie"])
         if platform.system() != "Darwin":
             cmd.append("-fopenmp")
         else:

@@ -46,7 +46,7 @@ jobs:
           CIBW_ARCHS_MACOS: arm64
           CIBW_ENVIRONMENT_MACOS: "MACOSX_DEPLOYMENT_TARGET=15.0"
           CIBW_TEST_REQUIRES: pytest
-          CIBW_TEST_COMMAND: "python -c 'import carina; p = carina.find_or_build_core(); print(p); assert p.is_file()'"
+          CIBW_TEST_COMMAND: "python -c \"import struct, subprocess, sys, carina; p = carina.find_or_build_core(); assert p.is_file(), p; assert (not sys.platform.startswith('linux')) or struct.unpack('<H', p.read_bytes()[16:18])[0] == 3, 'non-PIE'; r = subprocess.run([str(p), '--help'], stdout=subprocess.PIPE, stderr=subprocess.PIPE); assert r.returncode >= 0, r.returncode; print('OK', r.returncode)\""
       - uses: actions/upload-artifact@v4
         with:
           name: carina-wheels-${{ matrix.os }}
