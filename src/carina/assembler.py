@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -66,7 +67,18 @@ def find_or_build_core(force_rebuild: bool = False) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = target.with_suffix(f".{os.getpid()}.tmp")
 
-    cmd = [cxx, "-O3", "-std=c++20", "-fopenmp", f"-I{inc_dir}"]
+    cmd = [cxx, "-O3", "-std=c++20", f"-I{inc_dir}"]
+    if platform.system() != "Darwin":
+        cmd.append("-fopenmp")
+    else:
+        omp_added = False
+        for omp_prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+            if os.path.isdir(omp_prefix):
+                cmd += ["-Xpreprocessor", "-fopenmp", f"-I{omp_prefix}/include", f"-L{omp_prefix}/lib", "-lomp"]
+                omp_added = True
+                break
+        if not omp_added:
+            cmd.append("-Wno-unknown-pragmas")
     prefix = Path(sys.prefix)
     if (prefix / "include" / "zlib.h").is_file():
         cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]

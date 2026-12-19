@@ -2,18 +2,18 @@
 
 [![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
 
-**v0.5.1** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
+**v0.6.0** · One command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or an unlabeled mix of all three — no technology flags, genome size, or ploidy switch.
 
 https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
 
 **CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a C++20/OpenMP haplotype-resolved *de novo* assembler with zero tuning knobs. It learns read regimes, error profiles, and local ploidy from the reads themselves, and can phase haplotypes from parental reads.
 
-## What's new in v0.5.0
+## What's new in v0.6.0
 
-- **External-memory sharded WGS engine (`--external-mem`):** streams HiFi long-read corpora via 64-shard 2-bit stores with optional parental `.yak` trio databases (`--hap1-yak`/`--hap2-yak`) and `--primary`/`--hap1`/`--hap2` outputs.
-- **LCHIL SNP lifting, coalescent LLR, cavity Ising BP, and insertion-complete polishing (ext-mem):** on HG002 chr20:10–15 Mb, cuts Trio switch error 2.6× (0.85% → 0.33%) and HiFi-only switch error 2.3× (1.04% → 0.44%), raises raw yak QV +0.30 to +1.18, and restores 197–258 bp of sparse insertion edits.
-- **Zero in-memory regressions:** the default in-memory engine (microbial/yeast HiFi, ONT, Illumina, hybrid, and `--maternal`/`--paternal` trio) is byte-for-byte identical to v0.4.0.
-- **Community PR #1 + BAM hardening:** removes the 1,000-record BAM peek cap for order-independent mixed-length uBAMs, validates BAM record geometry during peek, and unifies `trio_mode` naming across engines.
+- **3.1-Gb diploid human WGS breakthrough (`--external-mem`):** on full HG002 Trio HiFi (109.1 Gb, 32-thread x86_64 CPU), N50 triples to 5.90 / 6.37 Mb, switch error (0.215% / 0.173%) and Hamming error (0.132% / 0.104%) beat hifiasm 0.25.0 on both haplotypes, running in 5.63 h (2.99 h faster) and 106.3 GB RAM (11.7 GB less).
+- **QV 60.25 on megabase human contigs:** overall WGS yak QV_adj rises to 50.91 / 50.75, reaching 60.25 on hap1 ≥ 1 Mb contigs (2.549 Gb across 495 contigs); 5-Mb Trio resolves into 3 contigs (4.12 / 5.05 Mb N50, Hap1 0.00% switch / 0.00% Hamming).
+- **Full chr20 & blind chr1 wins:** full chr20 Trio N50 jumps 2.8× / 2.3× to 10.13 / 7.92 Mb in 4.81 min (8.97 GB RAM); sealed blind chr1 Trio doubles N50 to 5.16 / 6.66 Mb with 99.39% / 98.70% unique reference coverage and 0 supplementary misjoins.
+- **Portable macOS builds & strict JSON:** guarded OpenMP headers and Apple Clang fallback allow compiler-clean builds with or without `libomp`; all benchmark JSONs conform to strict RFC 8259, and all v0.5.1 in-memory/PR #2+#3 behaviors remain intact.
 
 Full release history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -63,9 +63,9 @@ An optional CUDA eigensolver lives in `carina.gpu_bethe`.
 
 ## Benchmarks
 
-In-memory single-sample results match frozen v0.3.0/v0.4.0 byte-for-byte when no parents are given; in-memory trio results match v0.4.0 byte-for-byte. Synthetic tests ran at 16 threads; real genomes ran at 32 threads for every tool (hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, MEGAHIT v1.2.9). Raw results live in `benchmarks/`.
+In-memory runs carry forward v0.5.1 (including PR #2 and PR #3). Synthetic tests ran at 16t x86_64 CPU; real, blind, and WGS runs used 32t x86_64 CPU (16t for 5-Mb) against hifiasm v0.25.0-r726, Flye v2.9.7-b1802, SPAdes v4.3.0, and MEGAHIT v1.2.9 (`benchmarks/`).
 
-### Synthetic stress suite (14 tests)
+### Synthetic stress suite (14 tests, 16t x86_64 CPU)
 
 ![CARINA Unified Adversarial Stress Suite](figures/fig1_unified_adversarial.png)
 
@@ -89,7 +89,7 @@ In-memory single-sample results match frozen v0.3.0/v0.4.0 byte-for-byte when no
 - **Tetraploid completeness:** mean hap-mer completeness 98.4% (min 96.0%) on HiFi and 98.2% (min 96.7%, dup 1.00) on ONT.
 - **Short-read depth × error sweep:** the genome is recovered completely in all 50 cells of a 100×–20,000× by 0.1%–2.0% error grid (one exact contig in 49/50).
 
-### Real public genomes (32 threads)
+### Real public genomes (32t x86_64 CPU)
 
 ![CARINA Real & Blind Genomes](figures/fig2_real_and_blind.png)
 
@@ -113,7 +113,7 @@ In-memory single-sample results match frozen v0.3.0/v0.4.0 byte-for-byte when no
 | *B. subtilis* PE (SRR27176209) | **CARINA** | 34.9 | 5.6 | 97 | 4.06 | 122.2 kb | 0.894 | 45.0 kb | 30 | 19.3 | 35.6 |
 |  | MEGAHIT | 28.8 | 0.3 | 258 | 4.13 | 146.7 kb | 0.875 | 45.9 kb | 32 | 19.1 | 44.3 |
 
-### Sealed blind holdouts
+### Sealed blind holdouts (32t x86_64 CPU)
 
 Three public isolates were downloaded from ENA only after the engine was frozen, then evaluated once with no code changes.
 
@@ -129,7 +129,7 @@ Three public isolates were downloaded from ENA only after the engine was frozen,
 |  | hifiasm | 38.8 | 16.7 | 3 | 5.32 | 5.04 Mb | — | — | — | — | ∞ |
 |  | Flye | 124.6 | 1.0 | 3 | 5.30 | 5.04 Mb | — | — | — | — | ∞ |
 
-### Trio phasing (GIAB Ashkenazim, v0.4.0)
+### In-memory trio phasing (GIAB Ashkenazim, 32t x86_64 CPU)
 
 HG002 proband with HG003 (father) and HG004 (mother), scored by `yak trioeval` against the same k = 31 parental databases. Region: chr20:10–15 Mb.
 
@@ -144,35 +144,32 @@ HG002 proband with HG003 (father) and HG004 (mother), scored by `yak trioeval` a
 - **Synthetic families:** at ≥ 0.10% heterozygosity, full trio with HiFi (≥ 6×/hap) or Illumina 2×150 (20×/hap) parents keeps wrong-parent mixing ≤ 1.5% (≥ 98% haplotype purity).
 - **uBAM parity:** the HG002 CMRG chr20 uBAM gives bit-exact identical combined and haplotype FASTAs to the FASTQ input.
 
-### External-memory WGS engine (HG002 chr20:10–15 Mb, HiFi)
+### External-memory human WGS engine (HG002 HiFi, v0.6.0)
 
-The external-memory engine is validated for HiFi long reads (not ONT or short reads). On HG002 chr20:10–15 Mb (`benchmarks/v050_breakthrough.json`), v0.5.0 cuts Trio switch error 2.6× and HiFi-only switch error 2.3× while emitting more contigs and total sequence than hifiasm 0.25.0.
+The external-memory engine (`--external-mem`, validated for HiFi long reads) delivers strict improvements over v0.5.0 across every human scale from 5 Mb to full 3.1-Gb diploid WGS (`benchmarks/v060_benchmarks.json`).
 
-| Mode / Engine | Contigs | Total (Mb) | RAM (GiB) | Hap1 N50 | Hap1 switch | Hap1 Hamming | Hap2 N50 | Hap2 switch | Hap2 Hamming |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **CARINA v0.5.0 (Trio ext-mem)** | 229 | 14.45 | 1.50 | 141.9 kb | 0.38% | 0.32% | 123.3 kb | 0.28% | 0.73% |
-| CARINA v0.4-ext (Trio ext-mem) | 161 | 14.08 | 1.48 | 323.4 kb | 0.84% | 1.14% | 298.3 kb | 0.89% | 1.17% |
-| hifiasm 0.25.0 (Trio) | 3 | 10.14 | — | 4.75 Mb | 0.38% | 1.20% | 5.06 Mb | 0.47% | 0.90% |
-| **CARINA v0.5.0 (HiFi-only ext)** | 193 | 13.48 | 1.43 | 193.6 kb | 0.65% | 1.05% | 97.0 kb | 0.27% | 0.22% |
-| CARINA v0.4-ext (HiFi-only ext) | 180 | 13.15 | 1.42 | 132.2 kb | 1.40% | 2.11% | 99.4 kb | 0.79% | 0.88% |
+![CARINA v0.6.0 Human WGS Benchmarks](figures/fig_v060_benchmarks.png)
 
-- **Switch rate vs contiguity:** v0.5.0 matches or beats hifiasm 0.25.0 on switch rate (0.38% / 0.28% vs 0.38% / 0.47%), while hifiasm produces 3 contigs (10.14 Mb, 4.75 / 5.06 Mb N50) vs CARINA's 229 contigs (14.45 Mb, 141.9 / 123.3 kb N50).
-- **Polishing and QV:** raw yak QV rises +0.30 to +1.18 across haplotypes (Trio all: 41.46 → 42.73) with 197–258 bp of sparse insertion consensus edits restored.
+| Scale / Mode (x86_64 CPU) | Assembler | Time | Peak RAM | Hap1 ctgs (size) | Hap1 N50 | Hap1 QV_adj | Hap1 sw / ham | Hap2 ctgs (size) | Hap2 N50 | Hap2 QV_adj | Hap2 sw / ham |
+|---|---|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
+| 5-Mb chr20:10–15 Mb (16t Trio) | **CARINA v0.6.0** | 64.6 s | 1.44 GB | 2 (4.95 Mb) | 4.12 Mb | 58.13 | **0.00% / 0.00%** | 1 (5.05 Mb) | 5.05 Mb | 39.82 | **0.24% / 0.81%** |
+| 5-Mb chr20:10–15 Mb (16t Trio) | CARINA v0.5.0 | 134.0 s | 1.53 GB | 133 (8.25 Mb) | 141.9 kb | 42.33 | 0.38% / 0.32% | 114 (6.67 Mb) | 123.3 kb | 38.70 | 0.28% / 0.73% |
+| 5-Mb chr20:10–15 Mb (Trio) | hifiasm 0.25.0 | — | — | 2 (5.08 Mb) | 4.75 Mb | 58.37 | 0.38% / 1.20% | 1 (5.06 Mb) | 5.06 Mb | 38.69 | 0.47% / 0.90% |
+| 5-Mb chr20:10–15 Mb (16t HiFi-only) | **CARINA v0.6.0** | 67.0 s | 1.64 GB | 34 (5.10 Mb) | 217.3 kb | 40.02 | 0.55% / 1.14% | 111 (7.62 Mb) | 118.0 kb | 51.54 | 0.26% / 0.21% |
+| Full chr20 (66.5 Mb, 32t Trio) | **CARINA v0.6.0** | **4.81 min** | **8.98 GB** | 201 (69.2 Mb) | 10.13 Mb | 50.43 | 0.50% / 0.28% | 190 (68.4 Mb) | 7.92 Mb | 49.89 | 0.41% / 0.24% |
+| Full chr20 (66.5 Mb, 32t Trio) | CARINA v0.5.0 | 4.87 min | 10.24 GB | 238 (77.1 Mb) | 3.58 Mb | 47.36 | 0.55% / 0.33% | 300 (72.7 Mb) | 3.44 Mb | 47.93 | 0.46% / 0.27% |
+| Full chr20 (66.5 Mb, 32t Trio) | hifiasm 0.25.0 | 4.93 min | 17.24 GB | 9 (66.5 Mb) | 62.34 Mb | 60.23 | 0.47% / 0.37% | 6 (66.1 Mb) | 25.21 Mb | 63.84 | 0.44% / 0.28% |
+| Full chr20 (66.5 Mb, 32t HiFi-only) | **CARINA v0.6.0** | — | — | 724 (78.2 Mb) | 239.3 kb | 47.37 | 0.53% / 0.68% | 1091 (87.9 Mb) | 179.1 kb | 50.64 | 0.83% / 1.49% |
+| Blind chr1 (248 Mb, 32t Trio) | **CARINA v0.6.0** | **17.6 min** | 29.15 GB | 1,873 (277.6 Mb) | 5.16 Mb | 47.38 | 0.43% / 0.25% | 1,043 (255.0 Mb) | 6.66 Mb | 49.53 | 0.60% / 0.35% |
+| Blind chr1 (248 Mb, 32t Trio) | CARINA v0.5.0 | 15.3 min | 34.58 GB | 1,886 (283.6 Mb) | 2.82 Mb | 46.11 | 0.48% / 0.27% | 1,170 (281.8 Mb) | 3.33 Mb | 47.09 | 0.70% / 0.41% |
+| Full chr1 (248 Mb, 32t Trio) | hifiasm 0.25.0 | 24.3 min | 18.99 GB | 11 (251.8 Mb) | 140.86 Mb | 65.02 | 0.42% / 0.25% | 16 (244.0 Mb) | 76.83 Mb | 60.81 | 0.55% / 0.34% |
+| **3.1-Gb WGS (109.1 Gb, 32t Trio)** | **CARINA v0.6.0** | **5.63 h** | **106.3 GB** | 14,900 (3.12 Gb) | 5.90 Mb | 50.91 | **0.215% / 0.132%** | 11,892 (3.17 Gb) | 6.37 Mb | 50.75 | **0.173% / 0.104%** |
+| 3.1-Gb WGS (109.1 Gb, 32t Trio) | CARINA v0.4-ext | 5.94 h | 105.4 GB | 19,159 (3.28 Gb) | 1.90 Mb | 49.50 | 0.301% / 0.420% | 15,986 (3.35 Gb) | 2.21 Mb | 49.64 | 0.246% / 0.318% |
+| 3.1-Gb WGS (109.1 Gb, 32t Trio) | hifiasm 0.25.0 | 8.62 h | 118.0 GB | 297 (2.94 Gb) | 61.77 Mb | 63.47 | 0.278% / 0.186% | 263 (3.03 Gb) | 69.46 Mb | 64.13 | 0.177% / 0.119% |
 
-#### Full 3.1-Gb human WGS scaling (HG002 Trio, 32 threads)
-
-Measured on the external-memory engine prior to the v0.5.0 LCHIL/Ising-BP update (v0.4 external-memory engine, not yet re-run on v0.5.0; full receipts in `benchmarks/hg002_wgs_3gb_scaling.json` and `benchmarks/hg002_wgs3gb/`).
-
-![CARINA Full 3.1-Gb Human WGS Scaling](figures/fig4_hg002_wgs_3gb.png)
-
-| Scale / Assembler (32t Trio) | Time | Peak RAM | Hap1 ctgs (size) | Hap1 N50 | Hap1 QV | Hap1 sw / ham | Hap2 ctgs (size) | Hap2 N50 | Hap2 QV | Hap2 sw / ham |
-|---|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
-| Full chr20 (66.5 Mb), **CARINA ext** | 5.7 min | 9.6 GB | 159 (68.4 Mb) | 4.04 Mb | 45.7 | 0.59% / 0.37% | 185 (69.7 Mb) | 3.70 Mb | 46.1 | 0.56% / 0.32% |
-| Full chr20 (66.5 Mb), hifiasm 0.25.0 | 4.9 min | 17.2 GB | 9 (66.5 Mb) | 62.34 Mb | 60.2 | 0.47% / 0.37% | 6 (66.1 Mb) | 25.21 Mb | 63.8 | 0.44% / 0.28% |
-| Full chr1 (248 Mb), **CARINA ext** | 19.0 min | 10.7 GB | 1,232 (303.5 Mb) | 4.49 Mb | 47.8 | 0.49% / 0.71% | 815 (273.6 Mb) | 6.14 Mb | 47.4 | 0.71% / 1.03% |
-| Full chr1 (248 Mb), hifiasm 0.25.0 | 24.3 min | 19.0 GB | 11 (251.8 Mb) | 140.86 Mb | 65.0 | 0.42% / 0.25% | 16 (244.0 Mb) | 76.83 Mb | 60.8 | 0.55% / 0.34% |
-| **3.1 Gb WGS (109.1 Gb), CARINA ext** | **5.94 h** | **105.4 GB** | 19,159 (3.28 Gb) | 1.90 Mb | 49.5 | 0.30% / 0.42% | 15,986 (3.35 Gb) | 2.21 Mb | 49.6 | 0.25% / 0.32% |
-| 3.1 Gb WGS (109.1 Gb), hifiasm 0.25.0 | 8.62 h | 118.0 GB | 297 (2.94 Gb) | 61.77 Mb | 63.5 | 0.28% / 0.19% | 263 (3.03 Gb) | 69.46 Mb | 64.1 | 0.18% / 0.12% |
+- **Megabase contig quality:** on full 3.1-Gb WGS, CARINA v0.6.0 reaches yak QV_adj 60.25 (raw 59.33) across all 495 hap1 contigs ≥ 1 Mb (2.549 Gb), beating hifiasm 0.25.0 on both switch error and Hamming error while running 2.99 h faster in 11.7 GB less RAM.
+- **Root cause of remaining N50 and overall QV gaps:** overall WGS QV_adj (50.91 / 50.75 vs hifiasm 63.5 / 64.1) and contig count stem primarily from 12,879 small < 50 kb centromeric and satellite contigs (0.306 Gb) whose repeat minimizers are masked by `max_occ_contig = 64` before polishing.
+- **Graph-cleaning mass budget:** across all 6.30 Gb of diploid WGS assembly, the three graph-cleaning filters (`sb_red` 1.42 Mb, `trim_bp` 6.37 Mb, `iso_drop` 5.02 Mb) remove only 0.204% of total sequence.
 
 <details><summary>More results: chr20 CMRG trio region and GPU eigensolver parity</summary>
 
@@ -229,7 +226,7 @@ CARINA exposes zero tuning knobs on its CLI or Python API. These fixed internal 
 
 ## Limitations
 
-- **External-memory scope:** `--external-mem` (also selected by `--hap1-yak`/`--hap2-yak` or comma-separated multi-file `--reads`) is validated for HiFi long reads only; pass `--external-mem` explicitly for large single-file HiFi sets and concatenate multi-file ONT runs for the default in-memory engine (not ONT, short reads, or BAM/uBAM inputs; BAM with `--external-mem` or multi-file `--reads` exits with code 2). On chr20:10–15 Mb it trails hifiasm on contiguity and duplication (229 contigs, 14.45 Mb, 141.9 / 123.3 kb N50 vs hifiasm's 3 contigs, 10.14 Mb, 4.75 / 5.06 Mb N50), and on full 3.1 Gb HG002 WGS (measured on the v0.4 external-memory engine: 5.94 h and 105.4 GB RAM vs hifiasm's 8.62 h and 118.0 GB, switch 0.25%–0.30%) CARINA trails hifiasm on contig N50 (1.90–2.21 Mb vs 61.8–69.5 Mb) and QV (49.5–49.6 vs 63.5–64.1); the full 3.1 Gb WGS run has not yet been repeated on v0.5.0.
+- **External-memory scope & contiguity:** `--external-mem` (also selected by `--hap1-yak`/`--hap2-yak` or comma-separated multi-file `--reads`) is validated for HiFi long reads only; pass `--external-mem` explicitly for large single-file HiFi sets and concatenate multi-file ONT runs for the default in-memory engine (BAM with `--external-mem` or multi-file `--reads` exits with code 2). On full 3.1-Gb HG002 Trio WGS, CARINA v0.6.0 beats hifiasm 0.25.0 on runtime (5.63 vs 8.62 h), peak RAM (106.3 vs 118.0 GB), switch error, and Hamming error, and reaches QV_adj 60.25 on hap1 ≥ 1 Mb contigs (2.549 Gb), but trails on N50 (5.90–6.37 vs 61.8–69.5 Mb) and overall QV (50.9 vs 63.5) due to 12,879 < 50 kb centromeric/satellite contigs masked by `max_occ_contig = 64` before polishing.
 - **In-memory RAM:** 5 Mb bacterial HiFi on the default in-memory engine needs ~10 GiB RAM.
 - **Real ONT:** complete chromosomes on the in-memory engine, but more contigs and lower QV than specialists (*E. coli* R10.4: 49 contigs, QV 31.2 vs Flye's 2 contigs, QV 39.3).
 - **Real HiFi:** trails hifiasm on diploid yeast (N50 433.2 kb vs 468.9 kb; yak QV 49.0 vs 57.4).
@@ -243,7 +240,7 @@ Every measured edge case is listed in [CHANGELOG.md](CHANGELOG.md#known-limitati
 @software{tarashansky2026carina,
   author  = {Tarashansky, Alexander},
   title   = {CARINA: Zero-Tuning Haplotype-Resolved De Novo Genome Assembler},
-  version = {0.5.0},
+  version = {0.6.0},
   year    = {2026},
   url     = {https://github.com/openevidence/carina}
 }

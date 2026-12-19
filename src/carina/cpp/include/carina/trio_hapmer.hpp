@@ -15,7 +15,16 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 
 namespace carina {
 
@@ -591,6 +600,7 @@ static inline std::vector<double> apply_trio_hapmer_phasing(
     int n_threads,
     int& n_trio_cuts_out
 ) {
+    (void)n_threads;
     n_trio_cuts_out = 0;
     const int Nt = (int)templates.size();
     std::vector<double> L0(Nt, 0.0);

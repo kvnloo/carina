@@ -341,9 +341,9 @@ def real_block(fig, y0, cases, rh=0.2, gap=0.13, xlabel=True):
             axN.annotate(fmt_bp(r["n50"]), (r["n50"], yy), xytext=(-5 if right else 5, 0), textcoords="offset points",
                          ha="right" if right else "left", va="center", fontsize=6.3, color="#555555")
             q, qr = r.get("yak_qv_adj"), r.get("yak_qv_raw")
-            if q is not None:
+            if q is not None or r.get("yak_qv_zero_errors"):
                 has_q = True
-                if math.isinf(q):
+                if r.get("yak_qv_zero_errors") or (q is not None and math.isinf(q)):
                     axQ.plot(qmax - 1.2, yy, marker=">", ms=5.2, color=c, mec="white", mew=0.4, ls="none", zorder=4, clip_on=False)
                     axQ.text(qmax - 3.4, yy, "no errors found", ha="right", va="center", fontsize=6.0, color="#555555")
                 else:

@@ -146,8 +146,9 @@
       "n50": 5042504,
       "max_ctg": 5042504,
       "aun": 4785415.5,
-      "yak_qv_raw": Infinity,
-      "yak_qv_adj": Infinity
+      "yak_qv_raw": null,
+      "yak_qv_adj": null,
+      "yak_qv_zero_errors": true
     },
     {
       "case": "B3_ecoli_hifi",
@@ -162,8 +163,9 @@
       "n50": 5042504,
       "max_ctg": 5042504,
       "aun": 4808015.9,
-      "yak_qv_raw": Infinity,
-      "yak_qv_adj": Infinity
+      "yak_qv_raw": null,
+      "yak_qv_adj": null,
+      "yak_qv_zero_errors": true
     }
   ]
 }

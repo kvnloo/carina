@@ -39,7 +39,16 @@
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 #include <zlib.h>
 
 namespace carina_short {
@@ -1325,6 +1334,7 @@ inline ReadCleanSpans find_clean_read_spans_impl(
     SolidKmerTable<NW> tbl = index_unitigs_table<NW>(prev_unitigs, k_prev, n_threads);
     const KmerGeom g = tbl.geom;
     const int T = std::max(1, n_threads);
+    (void)T;
 
     #pragma omp parallel for num_threads(T) schedule(dynamic, 4096)
     for (size_t ri = 0; ri < n_reads; ++ri) {

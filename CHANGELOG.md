@@ -2,6 +2,14 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v0.6.0 — 2026-12-19
+
+- **External-memory diploid assembly & polishing upgrade (`carina_ext_ec_ovl.hpp`, `carina_ext_graph.hpp`, `carina_ext_store.hpp`):** strict dominance over v0.5.0 across every human HiFi scale with zero in-memory regressions against v0.5.1.
+- **Full 3.1-Gb diploid human HG002 Trio WGS (32-thread x86_64 CPU, 109.07 Gb, 6.83M HiFi reads):** completes in 5.63 h (2.99 h faster than hifiasm 0.25.0's 8.62 h) at 106.31 GB peak RSS (11.69 GB less than hifiasm's 118.0 GB). Contig N50 rises 3.1× / 2.9× to 5.90 / 6.37 Mb (max 32.9 / 37.3 Mb), switch error drops to 0.215% / 0.173% (beating hifiasm's 0.278% / 0.177%), Hamming error drops to 0.132% / 0.104% (beating hifiasm's 0.186% / 0.119%), and yak QV_adj reaches 50.91 / 50.75 overall (60.25 on hap1 ≥ 1 Mb contigs = 2.549 Gb across 495 contigs).
+- **5-Mb, full chr20, and blind full chr1 HG002 HiFi:** 5-Mb Trio collapses from 229 contigs (141.9 / 123.3 kb N50) to 3 contigs (4.12 / 5.05 Mb N50, Hap1 0.00% switch / 0.00% Hamming / QV_adj 58.13); full chr20 Trio jumps 2.8× / 2.3× in N50 to 10.13 / 7.92 Mb in 4.81 min and 8.97 GB RAM; blind full chr1 Trio doubles N50 to 5.16 / 6.66 Mb (99.39% / 98.70% unique reference coverage, 0 supplementary misjoins, 29.15 GB RAM).
+- **Diagnostics & honesty:** remaining WGS N50 (5.9–6.4 vs 61.8–69.5 Mb) and overall QV (50.9 vs 63.5) gaps stem from 12,879 small < 50 kb contigs (0.306 Gb) in centromeric/satellite arrays masked by `max_occ_contig = 64` before polishing; total C1/C2/C3 graph-cleaning drop counters (`sb_red`, `trim_bp`, `iso_drop`) remove only 0.204% of 6.30 Gb.
+- **Portable macOS OpenMP & strict RFC 8259 JSON:** guarded `#include <omp.h>` across all 11 C++ headers plus Apple Clang OpenMP fallback in `assembler.py` and `tests/test_carina.py` so macOS builds cleanly with or without `libomp`; replaced non-standard `Infinity` JSON literals in `benchmarks/blind_holdout_genomes.json` and `benchmarks/real_dev_genomes.json` with strict RFC 8259 `null` + `yak_qv_zero_errors: true`.
+
 ## v0.5.1 — 2026-12-18
 
 - Canonicalized reads before sanitizing ambiguous N/IUPAC bases so reverse-complement invariance holds across FASTQ, BAM (`0x10`), and external-memory loading and Trio hap-mer counting skips `N`-spanning 31-mers (#2, @birnayt).

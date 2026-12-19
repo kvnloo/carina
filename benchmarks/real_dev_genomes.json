@@ -118,8 +118,9 @@
       "n50": 4697458,
       "max_ctg": 4697458,
       "aun": 4461142.8,
-      "yak_qv_raw": Infinity,
-      "yak_qv_adj": Infinity
+      "yak_qv_raw": null,
+      "yak_qv_adj": null,
+      "yak_qv_zero_errors": true
     },
     {
       "case": "R1_ecoli_hifi",

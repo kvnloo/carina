@@ -17,7 +17,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 
 namespace carina_ext {
 
@@ -1253,6 +1262,9 @@ struct ExtOvlResult {
     std::vector<uint8_t> k_loc;       // 1 = haploid/hom, 2 = phased diploid
     std::vector<float> hap_depth;
     std::vector<float> tot_depth;
+    std::vector<float> compat_depth;
+    std::vector<float> med_kmer_occ;
+    double idx_med_occ = 0.0;
     uint64_t n_cross_cut = 0;
     uint64_t n_chim_cut = 0;
     double emp_eps_post = 0.0005;
@@ -1271,6 +1283,8 @@ static inline ExtOvlResult ext_discover_overlaps(
     res.k_loc.assign(N, 1);
     res.hap_depth.assign(N, 1.0f);
     res.tot_depth.assign(N, 1.0f);
+    res.compat_depth.assign(N, 1.0f);
+    res.med_kmer_occ.assign(N, 1.0f);
     if (N < 2) return res;
 
     auto t0 = std::chrono::steady_clock::now();
@@ -1370,6 +1384,7 @@ static inline ExtOvlResult ext_discover_overlaps(
         }
     }
     res.emp_eps_post = emp_eps_post;
+    res.idx_med_occ = (double)idx.med_occ;
     const double phi_post = std::clamp(0.003 + 0.35 * emp_eps_post, 0.003, 0.03);
     const double min_ovl_llr = std::log(std::max(1e4, (double)store.total_rle_bases * 10.0));
 
@@ -1388,8 +1403,10 @@ static inline ExtOvlResult ext_discover_overlaps(
         struct Hit { uint32_t v; uint8_t rc; int32_t diag; int32_t up; int32_t vp; };
         std::vector<Hit> hits;
         hits.reserve(12000);
-        struct CandG { int cnt; size_t beg, end; uint32_t v; uint8_t rc; };
+        struct CandG { int cnt; int32_t est_ovl; size_t beg, end; uint32_t v; uint8_t rc; uint8_t bkt; uint8_t full_col; };
         std::vector<CandG> bkts[3], cgroups;
+        std::vector<uint32_t> occs;
+        std::vector<uint8_t> aln_bkt;
         std::vector<int32_t> dsamp;
         std::vector<std::pair<int32_t, int32_t>> anc;
         AlnScratch sc;
@@ -1409,9 +1426,12 @@ static inline ExtOvlResult ext_discover_overlaps(
 
             extract_rle_minimizers(RU.bases, sp.K, sp.W, mins);
             hits.clear();
+            occs.clear();
+            occs.reserve(mins.size());
             for (const auto& m : mins) {
                 const auto* ke = idx.find_span(m.key);
                 if (!ke) continue;
+                occs.push_back(ke->raw_occ);
                 for (uint32_t j = 0; j < ke->len; ++j) {
                     uint64_t val = idx.postings[ke->beg + j];
                     uint32_t v = ShardedRleIndex::unpack_rid(val);
@@ -1426,6 +1446,10 @@ static inline ExtOvlResult ext_discover_overlaps(
                     if (rc) vp = (int32_t)store.meta[v].rle_len - vp - sp.K;
                     hits.push_back({v, rc, vp - (int32_t)m.pos, (int32_t)m.pos, vp});
                 }
+            }
+            if (!occs.empty()) {
+                std::nth_element(occs.begin(), occs.begin() + occs.size() / 2, occs.end());
+                res.med_kmer_occ[u] = (float)occs[occs.size() / 2];
             }
             if (hits.empty()) continue;
             std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) {
@@ -1460,20 +1484,43 @@ static inline ExtOvlResult ext_discover_overlaps(
                     else if (v_on_u_beg > 120 && v_on_u_end > Lu + 120) b = 1;
                     else if (v_on_u_beg < -120 && v_on_u_end < Lu - 120) b = 2;
                     else b = (v_on_u_end - Lu > -v_on_u_beg) ? 1 : 2;
-                    bkts[b].push_back({cnt, hi, hj, v, rc});
+                    int32_t min_up = hits[hi].up, max_up = hits[hi].up;
+                    for (size_t k = hi + 1; k < hj; ++k) {
+                        if (hits[k].up < min_up) min_up = hits[k].up;
+                        if (hits[k].up > max_up) max_up = hits[k].up;
+                    }
+                    int32_t est_ovl = std::max(0, std::min(Lu, v_on_u_end) - std::max(0, v_on_u_beg));
+                    int32_t anc_span = (max_up - min_up) + sp.K;
+                    int32_t min_col_cnt = std::max(4, est_ovl / std::max(1, sp.W * 4));
+                    uint8_t full_col = (est_ovl >= 300 && cnt >= min_col_cnt && (int64_t)anc_span * 10 >= (int64_t)est_ovl * 8) ? 1u : 0u;
+                    bkts[b].push_back({cnt, est_ovl, hi, hj, v, rc, (uint8_t)b, full_col});
                 }
                 hi = hj;
             }
 
             const size_t cap_b[3] = {36, 24, 24};
+            double bkt_scale[3] = {1.0, 1.0, 1.0};
             cgroups.clear();
             for (int b = 0; b < 3; ++b) {
                 auto& bv = bkts[b];
                 if (bv.empty()) continue;
+                int max_c = 0;
+                if (b == 0) {
+                    for (const auto& cg : bv) if (cg.cnt > max_c) max_c = cg.cnt;
+                }
+                const int strong_thr = std::max(4, max_c / 5);
                 std::sort(bv.begin(), bv.end(), [&](const CandG& a, const CandG& c) {
                     if (b == 0) {
-                        // Prioritize longer reads (rank ascending) with strong anchor support
-                        if (a.cnt != c.cnt && (a.cnt < 8 || c.cnt < 8)) return a.cnt > c.cnt;
+                        // Partition strong homologous hits (cnt >= max_c/5) ahead of sparse repeat scatter,
+                        // then prioritize longer reads (rank ascending) for longest-first containment ranking among dense candidates.
+                        bool sa = (a.cnt >= strong_thr);
+                        bool sc_ok = (c.cnt >= strong_thr);
+                        if (sa != sc_ok) return sa;
+                        if (sa) {
+                            if (rank[a.v] != rank[c.v]) return rank[a.v] < rank[c.v];
+                            return a.rc < c.rc;
+                        }
+                        if (a.cnt != c.cnt) return a.cnt > c.cnt;
                         if (rank[a.v] != rank[c.v]) return rank[a.v] < rank[c.v];
                         return a.rc < c.rc;
                     } else {
@@ -1483,11 +1530,22 @@ static inline ExtOvlResult ext_discover_overlaps(
                     }
                 });
                 size_t keep = std::min(bv.size(), cap_b[b]);
+                uint64_t raw_bp = 0, cap_bp = 0;
+                for (size_t i = 0; i < bv.size(); ++i) {
+                    if (bv[i].full_col) {
+                        raw_bp += (uint64_t)bv[i].est_ovl;
+                        if (i < keep) cap_bp += (uint64_t)bv[i].est_ovl;
+                    }
+                }
+                if (cap_bp > 0 && raw_bp > cap_bp) {
+                    bkt_scale[b] = std::min(4.0, (double)raw_bp / (double)cap_bp);
+                }
                 for (size_t i = 0; i < keep; ++i) cgroups.push_back(bv[i]);
             }
 
             alns.clear();
             nb_rles.clear();
+            aln_bkt.clear();
             double pair_err = std::max(0.015, emp_eps_post * 6.0 + 0.01);
             for (const auto& cg : cgroups) {
                 anc.clear();
@@ -1534,6 +1592,7 @@ static inline ExtOvlResult ext_discover_overlaps(
                 aln.v_phys_neg = (uint8_t)((cg.rc != 0) ^ store.is_flipped(cg.v));
                 alns.push_back(std::move(aln));
                 nb_rles.push_back(std::move(RV));
+                aln_bkt.push_back(cg.bkt);
             }
             if (alns.empty()) continue;
 
@@ -1592,6 +1651,7 @@ static inline ExtOvlResult ext_discover_overlaps(
             const double eps_p = std::clamp(emp_eps_post * 2.0, 0.001, 0.06);
             const double w_agree = std::log((1.0 - eps_p) / eps_p);
             double hap_cov_bp = (double)Lu;
+            double compat_cov_bp = (double)Lu;
 
             for (size_t ni = 0; ni < alns.size(); ++ni) {
                 const auto& a = alns[ni];
@@ -1641,6 +1701,7 @@ static inline ExtOvlResult ext_discover_overlaps(
                 } else {
                     double dw = (same_trio_hap || agree + dis > 0) ? 1.0 : (res.k_loc[u] >= 2 ? 0.5 : 1.0);
                     hap_cov_bp += dw * (double)(a.u_end - a.u_beg);
+                    compat_cov_bp += bkt_scale[aln_bkt[ni]] * (double)(a.u_end - a.u_beg);
                 }
 
                 // Containment check: is u strictly contained inside a longer (lower rank) same-haplotype read v?
@@ -1681,6 +1742,7 @@ static inline ExtOvlResult ext_discover_overlaps(
                 }
             }
             res.hap_depth[u] = (float)(hap_cov_bp / (double)Lu);
+            res.compat_depth[u] = (float)(compat_cov_bp / (double)Lu);
         }
     } // end omp parallel
 

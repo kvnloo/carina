@@ -22,7 +22,16 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 
 namespace carina_ext {
 
@@ -349,6 +358,7 @@ static inline bool stream_load_packed_reads(
     carina::RegimeMixture& mix_out,
     int n_threads = 16
 ) {
+    (void)n_threads;
     if (!store.open_for_write(backing_2bit_path, true)) {
         std::cerr << "[ERROR] Cannot open 2-bit store backing file: " << backing_2bit_path << "\n";
         return false;
@@ -539,8 +549,8 @@ public:
         return key;
     }
 
-    // Derive singleton-noise floor and high-copy repeat ceiling from the full multiplicity
-    // histogram of one YAK\2 file (occurrence-mass median).
+    // Derive sequencing-error valley floor and high-copy repeat ceiling from the full
+    // multiplicity histogram of one YAK\2 file (distinct-count valley + occurrence-mass median).
     static std::pair<int, int> calibrate_yak_bounds(const std::string& path, size_t n_bkt, int cbits) {
         const uint64_t cmask = (1ULL << cbits) - 1ULL;
         const int max_possible = (int)std::min<uint64_t>(cmask, 0x7FFFFFFFULL);
@@ -549,6 +559,7 @@ public:
         if (std::fseek(fp, 16, SEEK_SET) != 0) { std::fclose(fp); return {1, max_possible}; }
         constexpr size_t HIST_MAX = 4096;
         std::vector<uint64_t> hist_mass(HIST_MAX, 0);
+        std::vector<uint64_t> hist_cnt(HIST_MAX, 0);
         uint64_t total_mass = 0, ge5_mass = 0;
         std::vector<uint64_t> buf;
         for (size_t b = 0; b < n_bkt; ++b) {
@@ -563,18 +574,66 @@ public:
                     if (c >= 5) ge5_mass += c;
                     size_t bi = (size_t)std::min<uint64_t>(c, HIST_MAX - 1);
                     hist_mass[bi] += c;
+                    hist_cnt[bi] += 1;
                 }
             }
         }
         std::fclose(fp);
         int min_cnt = (total_mass > 0 && ge5_mass * 2 >= total_mass) ? 2 : 1;
-        uint64_t solid_mass = 0;
-        for (size_t c = (size_t)min_cnt; c < HIST_MAX; ++c) solid_mass += hist_mass[c];
-        int med_c = min_cnt;
-        uint64_t acc = 0;
-        for (size_t c = (size_t)min_cnt; c < HIST_MAX; ++c) {
-            acc += hist_mass[c];
-            if (acc * 2 >= solid_mass) { med_c = (int)c; break; }
+        auto mass_median_from = [&](int start_c) -> int {
+            uint64_t smass = 0;
+            for (size_t c = (size_t)start_c; c < HIST_MAX; ++c) smass += hist_mass[c];
+            if (smass == 0) return start_c;
+            uint64_t acc = 0;
+            for (size_t c = (size_t)start_c; c < HIST_MAX; ++c) {
+                acc += hist_mass[c];
+                if (acc * 2 >= smass) return (int)c;
+            }
+            return start_c;
+        };
+        int med_c = mass_median_from(min_cnt);
+        // Locate the spectrum valley separating the low-count error tail from the parental peak
+        // (handles Bloom-filtered YAK\2 files with hist_cnt[1] == 0 and clean synthetic spectra).
+        if (min_cnt >= 2 && med_c >= 6 && hist_cnt[2] > 0) {
+            const int c_base = (hist_cnt[1] > 0) ? 1 : 2;
+            auto sm = [&](int c) -> double {
+                int lo = std::max(c_base, c - 1);
+                int hi = std::min<int>((int)HIST_MAX - 2, c + 1);
+                return ((double)hist_cnt[lo] + 2.0 * (double)hist_cnt[c] + (double)hist_cnt[hi]) * 0.25;
+            };
+            int valley = 2;
+            bool found_valley = false;
+            int max_scan = std::min<int>((int)HIST_MAX - 4, std::max(4, med_c));
+            for (int c = c_base + 1; c <= max_scan; ++c) {
+                if (sm(c) <= sm(c - 1) && sm(c + 1) > sm(c) && sm(c + 2) > sm(c)) {
+                    valley = c;
+                    found_valley = true;
+                    break;
+                }
+            }
+            int search_start = found_valley ? (valley + 1) : std::max(3, med_c / 2);
+            int best_mode = search_start;
+            double best_h = -1.0;
+            for (int c = search_start; c < (int)HIST_MAX - 2; ++c) {
+                double v = sm(c);
+                if (v > best_h) { best_h = v; best_mode = c; }
+            }
+            int upper = std::max(2, best_mode / 2);
+            if (best_mode >= 6 && best_h > 0.0) {
+                int argmin_c = 2;
+                uint64_t argmin_v = hist_cnt[2];
+                for (int c = 2; c <= upper; ++c) {
+                    if (hist_cnt[c] < argmin_v) {
+                        argmin_v = hist_cnt[c];
+                        argmin_c = c;
+                    }
+                    if (c >= 3 && hist_cnt[c] > argmin_v * 2 && hist_cnt[c + 1] > hist_cnt[c]) break;
+                }
+                if (argmin_c > 2 && (double)argmin_v < best_h * 0.5) {
+                    min_cnt = argmin_c;
+                    med_c = mass_median_from(min_cnt);
+                }
+            }
         }
         int max_cnt = (med_c >= 4) ? std::min(max_possible, std::max(16, 4 * med_c)) : max_possible;
         return {min_cnt, max_cnt};

@@ -974,6 +974,24 @@ def test_extmem_truncated_gzip_fails_loudly(tmp_path: Path) -> None:
     assert p.returncode != 0
 
 
+def _cxx_omp_flags() -> list[str]:
+    import os
+    import platform
+    flags: list[str] = []
+    if platform.system() != "Darwin":
+        flags.append("-fopenmp")
+    else:
+        omp_added = False
+        for prefix in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"):
+            if os.path.isdir(prefix):
+                flags += ["-Xpreprocessor", "-fopenmp", f"-I{prefix}/include", f"-L{prefix}/lib", "-lomp"]
+                omp_added = True
+                break
+        if not omp_added:
+            flags.append("-Wno-unknown-pragmas")
+    return flags
+
+
 def test_v050_lchil_192_snps_coalescent_llr_and_ising_bp(tmp_path: Path) -> None:
     """Verify LCHIL recovers all 192/192 trinucleotide SNPs with 0 HP-slip FP, exact coalescent LLR, and zero-leakage Ising BP."""
     import shutil
@@ -1054,7 +1072,7 @@ int main() {
 ''',
         encoding="utf-8",
     )
-    cmd = [cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", str(src), "-o", str(exe), "-lz"]
+    cmd = [cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{inc}", str(src), "-o", str(exe), "-lz"]
     prefix = Path(sys.prefix)
     if (prefix / "include" / "zlib.h").is_file():
         cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]
@@ -1114,7 +1132,7 @@ int main() {{
 ''',
         encoding="utf-8",
     )
-    cmd = [cxx, "-O2", "-std=c++20", "-fopenmp", f"-I{core_dir}", str(src), "-o", str(exe), "-lz"]
+    cmd = [cxx, "-O2", "-std=c++20", *_cxx_omp_flags(), f"-I{core_dir}", str(src), "-o", str(exe), "-lz"]
     prefix = Path(sys.prefix)
     if (prefix / "include" / "zlib.h").is_file():
         cmd += [f"-I{prefix / 'include'}", f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"]

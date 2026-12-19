@@ -22,7 +22,16 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 
 namespace carina_v02 {
 

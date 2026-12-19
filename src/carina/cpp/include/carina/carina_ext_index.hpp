@@ -18,7 +18,16 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+#ifndef CARINA_OMP_STUBS_DEFINED
+#define CARINA_OMP_STUBS_DEFINED
+static inline int omp_get_thread_num() { return 0; }
+static inline int omp_get_max_threads() { return 1; }
+static inline void omp_set_num_threads(int) {}
+#endif
+#endif
 
 namespace carina_ext {
 
@@ -195,6 +204,7 @@ public:
         int n_threads,
         const std::vector<uint8_t>* skip_mask = nullptr
     ) {
+        (void)n_threads;
         clear();
         K = k_seed;
         W = w_seed;
@@ -441,6 +451,7 @@ public:
         int n_threads,
         uint32_t max_occ_contig = 64
     ) {
+        (void)n_threads;
         clear();
         K = k_seed;
         W = w_seed;

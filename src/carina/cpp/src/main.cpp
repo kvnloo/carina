@@ -417,6 +417,27 @@ int main(int argc, char** argv) {
             return 2;
         }
 
+        // Refresh Trio hap-mer labels on error-corrected reads (recovers reads whose raw errors masked a hap-mer)
+        if (trio.active) {
+            const uint32_t Nr = (uint32_t)ec_store.size();
+            uint64_t n_h1 = 0, n_h2 = 0;
+            #pragma omp parallel num_threads(n_threads) reduction(+:n_h1, n_h2)
+            {
+                std::string s;
+                #pragma omp for schedule(dynamic, 128)
+                for (uint32_t i = 0; i < Nr; ++i) {
+                    ec_store.decode_seq(i, s);
+                    uint8_t lab = trio.classify_seq(s);
+                    ec_store.meta[i].trio_hap = lab;
+                    if (i < raw_store.size()) raw_store.meta[i].trio_hap = lab;
+                    if (lab == 1) ++n_h1;
+                    else if (lab == 2) ++n_h2;
+                }
+            }
+            std::cerr << "[CARINA-TRIO] Re-labeled EC reads in " << elapsed() << "s: hap1=" << n_h1
+                      << " hap2=" << n_h2 << " hom/ambig=" << (Nr - n_h1 - n_h2) << "\n";
+        }
+
         // Stage C: Overlap Discovery + Reciprocal Phasing + Parallel Myers String Graph
         auto ovl_res = carina_ext::ext_discover_overlaps(ec_store, tmp_dir, n_threads, ec_st.emp_eps_rle);
         if (!ovl_res.ok) {
@@ -437,7 +458,9 @@ int main(int argc, char** argv) {
                 contig_hap.assign(asm_out.all_contigs.size(), 0);
                 for (size_t i = 0; i < asm_out.all_contigs.size(); ++i) {
                     if (asm_out.all_contigs[i].dosage == 1) {
-                        contig_hap[i] = trio.classify_seq(asm_out.all_contigs[i].seq);
+                        auto [c1, c2] = trio.count_seq(asm_out.all_contigs[i].seq, 4);
+                        if (c1 >= 4 && c1 >= 10 * c2) contig_hap[i] = 1;
+                        else if (c2 >= 4 && c2 >= 10 * c1) contig_hap[i] = 2;
                     }
                 }
             }
