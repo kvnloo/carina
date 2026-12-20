@@ -1387,3 +1387,93 @@ def test_reads2_symmetry_and_empty_input_validation(tmp_path: Path) -> None:
         hashlib.sha256((tmp_path / "asym_sl.fa").read_bytes()).hexdigest()
         == hashlib.sha256((tmp_path / "asym_ls.fa").read_bytes()).hexdigest()
     )
+
+
+def _read_ctgs(path: Path) -> list[str]:
+    seqs: list[str] = []
+    cur: list[str] = []
+    for ln in path.read_text(encoding="utf-8").splitlines():
+        if ln.startswith(">"):
+            if cur:
+                seqs.append("".join(cur))
+                cur = []
+        elif ln:
+            cur.append(ln.strip())
+    if cur:
+        seqs.append("".join(cur))
+    return seqs
+
+
+def test_short_read_long_insert_gap_closure_scales_with_insert_size(tmp_path: Path) -> None:
+    """Short-read paired-end gap closure scales with empirical insert size and emits exact sequence."""
+    rng = np.random.default_rng(77709)
+    genome = _rand_dna(rng, 30000)
+
+    r1: list[tuple[str, str, str]] = []
+    r2: list[tuple[str, str, str]] = []
+    for i in range(8000):
+        ins = int(np.clip(rng.normal(950.0, 40.0), 400, 1400))
+        pos = int(rng.integers(0, len(genome) - ins))
+        s1_a, s1_b = pos, pos + 150
+        s2_a, s2_b = pos + ins - 150, pos + ins
+        if (s1_b > 14760 and s1_a < 15250) or (s2_b > 14760 and s2_a < 15250):
+            continue
+        frag = genome[pos : pos + ins]
+        r1.append((f"p{i}/1", frag[:150], "I" * 150))
+        r2.append((f"p{i}/2", _revcomp(frag[-150:]), "I" * 150))
+
+    # Sparse 1x tiling reads across the 490 bp read-free window (bridged by mu=950 bp mate pairs)
+    for j, off in enumerate(range(14710, 15200, 110)):
+        frag = genome[off - 650 : off + 150]
+        r1.append((f"br_{j}/1", frag[:150], "I" * 150))
+        r2.append((f"br_{j}/2", _revcomp(frag[-150:]), "I" * 150))
+
+    fq1, fq2 = tmp_path / "longins_1.fq", tmp_path / "longins_2.fq"
+    _write_fq(fq1, r1)
+    _write_fq(fq2, r2)
+
+    out_fa = tmp_path / "longins.fa"
+    res = assemble(fq1, out_fa, reads2=fq2, threads=2)
+    assert res.n_contigs == 1, f"Expected single closed contig across 490 bp window, got {res.n_contigs}"
+    assert res.total_bp >= 29800 and res.n50 >= 29800
+    ctgs = _read_ctgs(out_fa)
+    assert len(ctgs) == 1 and (ctgs[0] in genome or _revcomp(ctgs[0]) in genome)
+
+
+def test_short_read_gap_closure_refuses_tandem_repeat_collapse(tmp_path: Path) -> None:
+    """Local gap closure refuses cyclic tandem-repeat bridges rather than emitting a collapsed misassembly."""
+    for unit_len in (100, 130):
+        rng = np.random.default_rng(77800 + unit_len)
+        base = _rand_dna(rng, 30000)
+        unit = base[14900 : 14900 + unit_len]
+        genome = base[: 14900 + unit_len] + unit + base[14900 + unit_len :]
+
+        lo, hi = 14760, 15250 + unit_len
+        r1: list[tuple[str, str, str]] = []
+        r2: list[tuple[str, str, str]] = []
+        for i in range(8000):
+            ins = int(np.clip(rng.normal(950.0, 40.0), 400, 1400))
+            pos = int(rng.integers(0, len(genome) - ins))
+            s1_a, s1_b = pos, pos + 150
+            s2_a, s2_b = pos + ins - 150, pos + ins
+            if (s1_b > lo and s1_a < hi) or (s2_b > lo and s2_a < hi):
+                continue
+            frag = genome[pos : pos + ins]
+            r1.append((f"p{i}/1", frag[:150], "I" * 150))
+            r2.append((f"p{i}/2", _revcomp(frag[-150:]), "I" * 150))
+        for j, off in enumerate(range(lo - 50, hi - 50, 110)):
+            frag = genome[off - 650 : off + 150]
+            r1.append((f"br_{j}/1", frag[:150], "I" * 150))
+            r2.append((f"br_{j}/2", _revcomp(frag[-150:]), "I" * 150))
+
+        fq1, fq2 = tmp_path / f"tan{unit_len}_1.fq", tmp_path / f"tan{unit_len}_2.fq"
+        _write_fq(fq1, r1)
+        _write_fq(fq2, r2)
+        out_fa = tmp_path / f"tan{unit_len}.fa"
+        res = assemble(fq1, out_fa, reads2=fq2, threads=2)
+        assert res.n_contigs >= 1
+        ctgs = _read_ctgs(out_fa)
+        for ctg in ctgs:
+            assert ctg in genome or _revcomp(ctg) in genome, (
+                f"Collapsed/inexact contig emitted on {unit_len} bp tandem repeat (len={len(ctg)})"
+            )

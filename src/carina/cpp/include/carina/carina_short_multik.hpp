@@ -36,6 +36,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -3051,6 +3052,18 @@ inline ContigResult resolve_repeats_expander(
         // Tries exact tips (trim=0) then interior-anchored (trim=35, bypassing 1-bp homopolymer/microsatellite
         // slippage artifacts at dead ends!) across k_loc in {31, 21, 15}.
         // Replaces sa[sa.size()-trim_a ..) and sb[0 .. trim_b) with bridge_seq!
+        // Maximum physically bridgeable gap derived once from empirical insert-size upper bound
+        // (ins.ins_hi), or longest read length when no paired-end insert estimate is available;
+        // bounded to [200, 4096] bp solely as an operational safety envelope on local BFS.
+        size_t max_read_len = 0;
+        for (size_t ri = 0; ri < pool.n_reads(); ++ri) {
+            if (pool.read_len(ri) > max_read_len) max_read_len = pool.read_len(ri);
+        }
+        const double max_bridge_gap = (ins.valid && std::isfinite(ins.ins_hi))
+            ? std::clamp(ins.ins_hi, 200.0, 4096.0)
+            : std::clamp(static_cast<double>(max_read_len), 200.0, 4096.0);
+        const int max_bridge_gap_int = static_cast<int>(std::ceil(max_bridge_gap));
+
         auto try_local_gap_close = [&](const std::string& sa, const std::string& sb,
                                        const std::vector<uint32_t>& local_rids,
                                        double est_gap,
@@ -3064,7 +3077,7 @@ inline ContigResult resolve_repeats_expander(
             if (local_rids.size() < 2 || sa.size() < 40 || sb.size() < 40) return false;
 
             const double sig = ins.valid ? ins.sigma : 60.0;
-            const int max_gap = std::min(400, std::max(120, static_cast<int>(std::ceil(est_gap + 3.5 * sig))));
+            const int max_gap = std::min(max_bridge_gap_int, std::max(120, static_cast<int>(std::ceil(est_gap + 3.5 * sig))));
             const int min_gap = std::max(-120, static_cast<int>(std::floor(est_gap - 3.5 * sig)));
 
             // Single-pass local overlap gap closure
@@ -3208,9 +3221,85 @@ inline ContigResult resolve_repeats_expander(
                             }
                         }
 
-                        // Accept if all reached paths agree in length within +/-12 bp (ruling out tandem ambiguity
-                        // while cleanly taking the max-bottleneck-coverage consensus over minor SNP bubbles!)
+                        // Accept if all reached paths agree in length within +/-12 bp AND no explored
+                        // start->target walk can traverse a directed cycle (tandem repeat whose copy number
+                        // cannot be determined by single-visit BFS). Because every node in `nodes` is
+                        // reachable from `s_fwd`, reverse-BFS from `t_fwd` followed by Kahn's topological
+                        // peel on the co-reachable subgraph detects all such cycles in O(|V|) time.
                         if (found_idx >= 0 && (max_hit_steps - min_hit_steps) <= 12) {
+                            std::unordered_map<uint64_t, uint32_t> kmer_id;
+                            kmer_id.reserve(nodes.size() * 2 + 16);
+                            std::vector<uint64_t> u_fwd, u_rc;
+                            u_fwd.reserve(nodes.size());
+                            u_rc.reserve(nodes.size());
+                            for (const auto& nd : nodes) {
+                                auto [it, ins_ok] = kmer_id.emplace(nd.fwd, static_cast<uint32_t>(u_fwd.size()));
+                                if (ins_ok) {
+                                    u_fwd.push_back(nd.fwd);
+                                    u_rc.push_back(nd.rc);
+                                }
+                            }
+                            const size_t nv = u_fwd.size();
+                            const uint32_t end_v = kmer_id.at(nodes[static_cast<size_t>(found_idx)].fwd);
+                            std::vector<std::array<int32_t, 4>> out_nb(nv, {-1, -1, -1, -1});
+                            std::vector<uint8_t> out_deg(nv, 0);
+                            std::vector<uint32_t> rev_deg(nv, 0);
+                            for (size_t u = 0; u < nv; ++u) {
+                                uint64_t cf = u_fwd[u], cr = u_rc[u];
+                                for (uint8_t b = 0; b < 4; ++b) {
+                                    uint64_t nf = ((cf << 2) | b) & gl.top_mask;
+                                    uint64_t nr = (cr >> 2) | (static_cast<uint64_t>(b ^ 3U) << gl.top_shift);
+                                    if (get_cnt(nf, nr) < min_c) continue;
+                                    auto it = kmer_id.find(nf);
+                                    if (it == kmer_id.end()) continue;
+                                    uint32_t v = it->second;
+                                    out_nb[u][out_deg[u]++] = static_cast<int32_t>(v);
+                                    ++rev_deg[v];
+                                }
+                            }
+                            std::vector<uint32_t> rev_off(nv + 1, 0);
+                            for (size_t u = 0; u < nv; ++u) rev_off[u + 1] = rev_off[u] + rev_deg[u];
+                            std::vector<uint32_t> rev_adj(rev_off[nv], 0);
+                            std::vector<uint32_t> rev_cur = rev_off;
+                            for (size_t u = 0; u < nv; ++u) {
+                                for (uint8_t k_i = 0; k_i < out_deg[u]; ++k_i) {
+                                    rev_adj[rev_cur[static_cast<size_t>(out_nb[u][k_i])]++] = static_cast<uint32_t>(u);
+                                }
+                            }
+                            std::vector<uint8_t> co_reach(nv, 0);
+                            std::vector<uint32_t> q;
+                            q.reserve(nv);
+                            co_reach[end_v] = 1;
+                            q.push_back(end_v);
+                            for (size_t qi = 0; qi < q.size(); ++qi) {
+                                uint32_t v = q[qi];
+                                for (uint32_t ei = rev_off[v]; ei < rev_off[v + 1]; ++ei) {
+                                    uint32_t p = rev_adj[ei];
+                                    if (!co_reach[p]) { co_reach[p] = 1; q.push_back(p); }
+                                }
+                            }
+                            const size_t s_count = q.size();
+                            std::vector<uint32_t> indeg(nv, 0);
+                            for (size_t qi = 0; qi < s_count; ++qi) {
+                                uint32_t u = q[qi];
+                                for (uint8_t k_i = 0; k_i < out_deg[u]; ++k_i) {
+                                    uint32_t v = static_cast<uint32_t>(out_nb[u][k_i]);
+                                    if (co_reach[v]) ++indeg[v];
+                                }
+                            }
+                            std::vector<uint32_t> kq;
+                            kq.reserve(s_count);
+                            for (size_t qi = 0; qi < s_count; ++qi) {
+                                if (indeg[q[qi]] == 0) kq.push_back(q[qi]);
+                            }
+                            for (size_t qi = 0; qi < kq.size(); ++qi) {
+                                uint32_t u = kq[qi];
+                                for (uint8_t k_i = 0; k_i < out_deg[u]; ++k_i) {
+                                    uint32_t v = static_cast<uint32_t>(out_nb[u][k_i]);
+                                    if (co_reach[v] && --indeg[v] == 0) kq.push_back(v);
+                                }
+                            }
+                            if (kq.size() < s_count) continue;
                             int steps = static_cast<int>(nodes[static_cast<size_t>(found_idx)].dist);
                             std::string path_bases(static_cast<size_t>(steps), 'A');
                             int cur = found_idx;
@@ -3455,7 +3544,7 @@ inline ContigResult resolve_repeats_expander(
                     else {
                         for (const auto& la : pieces[dp >> 1].left_anchors) r_anc.emplace_back(la.first ^ 1U, la.second);
                     }
-                    const int32_t max_g_filt = 420;
+                    const int32_t max_g_filt = static_cast<int32_t>(max_bridge_gap_int);
                     const int32_t min_g_filt = -k - static_cast<int32_t>(3.0 * ins.sigma);
                     for (const auto& ra : r_anc) {
                         for (const auto& ml : mate_links[ra.first]) {
@@ -3514,7 +3603,7 @@ inline ContigResult resolve_repeats_expander(
                 if (strong && best_tdp != 0xFFFFFFFFU) {
                     std::sort(best_gaps.begin(), best_gaps.end());
                     double est_gap = static_cast<double>(best_gaps[best_gaps.size() / 2]);
-                    if (est_gap <= 380.0 && est_gap >= -static_cast<double>(k) - 3.0 * (ins.valid ? ins.sigma : 50.0)) {
+                    if (est_gap <= max_bridge_gap && est_gap >= -static_cast<double>(k) - 3.0 * (ins.valid ? ins.sigma : 50.0)) {
                         int found_ov = 0;
                         std::string sa = seq_of_dp(static_cast<uint32_t>(dp));
                         std::string sb = seq_of_dp(best_tdp);

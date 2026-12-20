@@ -202,7 +202,9 @@ public:
         int w_seed,
         const std::string& tmp_dir,
         int n_threads,
-        const std::vector<uint8_t>* skip_mask = nullptr
+        const std::vector<uint8_t>* skip_mask = nullptr,
+        uint64_t override_med_occ = 0,
+        uint64_t override_max_rep = 0
     ) {
         (void)n_threads;
         clear();
@@ -332,8 +334,9 @@ public:
             }
             // Copy-number-aware bounds: keep up to 4x med_occ postings per key (preserves 2x-4x segdups!)
             // and only mask ultra-high-copy repeats (> 12x med_occ, e.g. Alu/LINE/centromeric satellites)
+            if (override_med_occ > 0) med_occ = override_med_occ;
             soft_keep = std::clamp<uint64_t>(med_occ * 4, 64, 256);
-            max_repeat_occ = std::max<uint64_t>(256, med_occ * 12);
+            max_repeat_occ = (override_max_rep > 0) ? override_max_rep : std::max<uint64_t>(256, med_occ * 12);
         }
 
         // Phase 2b: Ingest all 64 shards into compact CSR (one shard at a time; delete shard file immediately!)

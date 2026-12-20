@@ -785,11 +785,69 @@ public:
         return {c1, c2};
     }
 
-    uint8_t classify_seq(const std::string& seq) const {
-        auto [c1, c2] = count_seq(seq, 4);
+    static inline uint8_t label_from_counts(int c1, int c2) {
         if (c1 >= 2 && c1 >= 3 * c2 + 1) return 1;
         if (c2 >= 2 && c2 >= 3 * c1 + 1) return 2;
         return 0;
+    }
+
+    uint8_t classify_seq(const std::string& seq) const {
+        auto [c1, c2] = count_seq(seq, 4);
+        return label_from_counts(c1, c2);
+    }
+
+    // Single-pass dual classification returning (all_kmer_label, rle_safe_label), where rle_safe_label
+    // omits k-mers spanning a homopolymer run of length >= max_hp (default 11, matching the polishing
+    // long-run boundary) so 1-bp shifts in long homopolymers collapsed by RLE-space EC do not produce
+    // spurious one-sided parental hard-rejections during overlap discovery.
+    struct DualCounts { int a1 = 0, a2 = 0, r1 = 0, r2 = 0; };
+    DualCounts count_seq_dual(const std::string& seq, int max_hp = 11, int step = 4) const {
+        if (!active || (int)seq.size() < k) return {};
+        const int shift = (k - 1) * 2;
+        const size_t stride = (size_t)std::max(1, step);
+        uint64_t xf = 0, xr = 0;
+        int l = 0, prev_c = -1, cur_run = 0;
+        size_t last_hp_end = SIZE_MAX;
+        int a1 = 0, a2 = 0, r1 = 0, r2 = 0;
+        const size_t n = seq.size();
+        const char* s = seq.data();
+        for (size_t i = 0; i < n; ++i) {
+            int c = -1;
+            switch (s[i]) {
+                case 'A': case 'a': c = 0; break;
+                case 'C': case 'c': c = 1; break;
+                case 'G': case 'g': c = 2; break;
+                case 'T': case 't': c = 3; break;
+                default: c = -1; break;
+            }
+            if (c >= 0) {
+                if (c == prev_c) ++cur_run; else { prev_c = c; cur_run = 1; }
+                if (max_hp > 0 && cur_run >= max_hp) last_hp_end = i;
+                xf = ((xf << 2) | (uint64_t)c) & k_mask;
+                xr = (xr >> 2) | ((uint64_t)(3 - c) << shift);
+                if (++l >= k && (stride == 1 || (i % stride) == 0)) {
+                    uint64_t y = (xf < xr) ? xf : xr;
+                    uint64_t x = yak_hash64(y, k_mask);
+                    const auto& bv = fbuckets[(size_t)(x & FAST_MASK)];
+                    uint64_t key_hi = x >> FAST_BITS;
+                    auto it = std::lower_bound(bv.begin(), bv.end(), key_hi << 1);
+                    if (it != bv.end() && ((*it) >> 1) == key_hi) {
+                        bool is_h2 = ((*it) & 1ULL) != 0;
+                        if (is_h2) ++a2; else ++a1;
+                        if (!(max_hp > 0 && last_hp_end != SIZE_MAX && i - (size_t)(k - 1) <= last_hp_end - (size_t)(max_hp - 1))) {
+                            if (is_h2) ++r2; else ++r1;
+                        }
+                    }
+                }
+            } else {
+                l = 0; xf = 0; xr = 0; prev_c = -1; cur_run = 0; last_hp_end = SIZE_MAX;
+            }
+        }
+        return {a1, a2, r1, r2};
+    }
+    std::pair<uint8_t, uint8_t> classify_seq_dual(const std::string& seq, int max_hp = 11, int step = 4) const {
+        DualCounts dc = count_seq_dual(seq, max_hp, step);
+        return {label_from_counts(dc.a1, dc.a2), label_from_counts(dc.r1, dc.r2)};
     }
 };
 

@@ -427,11 +427,16 @@ int main(int argc, char** argv) {
                 #pragma omp for schedule(dynamic, 128)
                 for (uint32_t i = 0; i < Nr; ++i) {
                     ec_store.decode_seq(i, s);
-                    uint8_t lab = trio.classify_seq(s);
-                    ec_store.meta[i].trio_hap = lab;
-                    if (i < raw_store.size()) raw_store.meta[i].trio_hap = lab;
-                    if (lab == 1) ++n_h1;
-                    else if (lab == 2) ++n_h2;
+                    auto [lab_all, lab_rle] = trio.classify_seq_dual(s, 11, 4);
+                    ec_store.meta[i].trio_hap = lab_rle;
+                    if (i < raw_store.size()) {
+                        uint8_t rlab = raw_store.meta[i].trio_hap;
+                        // Keep uncollapsed raw-read label if EC changed only long-homopolymer k-mers;
+                        // upgrade unlabeled reads (or refresh reads with non-homopolymer evidence).
+                        raw_store.meta[i].trio_hap = (lab_rle != 0) ? lab_rle : rlab;
+                    }
+                    if (lab_rle == 1) ++n_h1;
+                    else if (lab_rle == 2) ++n_h2;
                 }
             }
             std::cerr << "[CARINA-TRIO] Re-labeled EC reads in " << elapsed() << "s: hap1=" << n_h1
