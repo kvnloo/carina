@@ -8,6 +8,10 @@ https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
 
 **CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a C++20/OpenMP haplotype-resolved *de novo* assembler with zero tuning knobs. It learns read regimes, error profiles, and local ploidy from the reads themselves, and can phase haplotypes from parental reads.
 
+## Known issues (0.7.0)
+
+- **Default in-memory mode crashes on mid-size HiFi sets — use `--external-mem`:** On a 4.98-Gb *Arabidopsis thaliana* HiFi set (`ERR17608907`, 32 threads), default mode segfaults (`SIGSEGV`, signal −11, exit 2) at 1,820.4 s and 106.6 GiB RSS. With `--external-mem` (HiFi only), it completes in 435.2 s at 15.02 GiB RSS (N50 4.90 Mb, QV 38.1). Use `--external-mem` beyond small HiFi genomes.
+
 ## What's new in v0.7.0
 
 - **2.6–2.7× longer 3.1-Gb human WGS contigs (`--external-mem`):** on HG002 Trio HiFi (109.1 Gb, 32-thread x86_64 CPU), N50 rises from 5.90 / 6.37 Mb to 16.05 / 16.52 Mb (alignment-broken NGA50 against T2T HG002v1.1: 16.60 / 16.52 Mb, up from 6.51 / 6.56 Mb; max contig 58.52 / 79.65 Mb).
