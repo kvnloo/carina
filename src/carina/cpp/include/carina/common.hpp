@@ -323,7 +323,7 @@ static inline bool read_bam_zlib(const std::string& path, std::vector<std::pair<
         size_t seq_bytes = ((size_t)l_seq + 1u) / 2u;
         size_t qual_off = seq_off + seq_bytes;
         if (qual_off + (size_t)l_seq > block_size) { gzclose(gz); return false; }
-        if ((flag & 0x900u) != 0u || l_seq == 0) continue; // skip secondary/supplementary or empty SEQ='*' 
+        if ((flag & 0x900u) != 0u || l_seq == 0) continue; // skip secondary/supplementary or empty SEQ='*'
         std::string seq((size_t)l_seq, 'A');
         for (int32_t i = 0; i < l_seq; ++i) {
             uint8_t b = rec[seq_off + (size_t)(i >> 1)];
