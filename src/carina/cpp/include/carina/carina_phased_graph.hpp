@@ -853,6 +853,12 @@ discover_contained_overlaps_and_phase(
             all_ovls.push_back(std::move(ov));
         }
     }
+    per_u_ovls.clear(); per_u_ovls.shrink_to_fit();
+    fwd_strobes.clear(); fwd_strobes.shrink_to_fit();
+    rev_strobes.clear(); rev_strobes.shrink_to_fit();
+    postings.clear(); postings.shrink_to_fit();
+    spans.clear(); spans.shrink_to_fit();
+    rc_rle_bases.clear(); rc_rle_bases.shrink_to_fit();
     std::sort(all_ovls.begin(), all_ovls.end(), [](const Overlap& a, const Overlap& b) {
         if (a.u != b.u) return a.u < b.u;
         if (a.v != b.v) return a.v < b.v;
@@ -958,7 +964,7 @@ discover_contained_overlaps_and_phase(
                 int n_cmp = 0;
                 int pu = anc_u, pv = anc_v;
                 int max_steps = std::min(du_len - pu - 80, dv_len - pv - 80);
-                while (n_cmp < max_steps) {
+                while (n_cmp < max_steps && pu < du_len && pv < dv_len) {
                     if (DU[pu] != DV[pv]) {
                         // Check if single-base substitution (next 5 bases match) vs indel
                         if (pu + 6 < du_len && pv + 6 < dv_len &&
@@ -2052,8 +2058,8 @@ assemble_phased_string_graph(
                 for (const auto& e : u_adj[ou]) if (e.ovl_rle > best_out[ou]) best_out[ou] = e.ovl_rle;
             }
             struct DropCand {
-                double ratio;
                 int ovl;
+                int dom_ovl;
                 int a, b;
             };
             std::vector<DropCand> to_drop;
@@ -2067,13 +2073,15 @@ assemble_phased_string_graph(
                     double dom_frac = (out_deg[ou] >= 3 || v_in >= 3) ? 0.80 : 0.75;
                     if (v_in >= 2 && dom_ovl > 0 && (double)e.ovl_rle < dom_frac * (double)dom_ovl) {
                         if (ou <= (v ^ 1)) {
-                            to_drop.push_back({(double)e.ovl_rle / (double)std::max(1, dom_ovl), e.ovl_rle, ou, v});
+                            to_drop.push_back({e.ovl_rle, std::max(1, dom_ovl), ou, v});
                         }
                     }
                 }
             }
             std::sort(to_drop.begin(), to_drop.end(), [](const DropCand& x, const DropCand& y) {
-                if (std::abs(x.ratio - y.ratio) > 1e-9) return x.ratio < y.ratio;
+                int64_t lhs = (int64_t)x.ovl * (int64_t)y.dom_ovl;
+                int64_t rhs = (int64_t)y.ovl * (int64_t)x.dom_ovl;
+                if (lhs != rhs) return lhs < rhs;
                 if (x.ovl != y.ovl) return x.ovl < y.ovl;
                 if (x.a != y.a) return x.a < y.a;
                 return x.b < y.b;
@@ -2109,7 +2117,7 @@ assemble_phased_string_graph(
                     if (outs[k].ovl_rle < thr && u_adj[ou].size() >= 3) {
                         remove_u_edge(ou, outs[k].to);
                         round_changes++;
-                        to_drop.push_back({0.0, outs[k].ovl_rle, ou, outs[k].to});
+                        to_drop.push_back({outs[k].ovl_rle, 1, ou, outs[k].to});
                     }
                 }
             }
