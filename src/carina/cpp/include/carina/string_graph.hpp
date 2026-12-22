@@ -129,7 +129,7 @@ static inline std::string stitch_rle_chain(
             int lo_a = std::max(0, exp_pa - search_rad * 2);
             int hi_a = std::min(La - K2, exp_pa + search_rad * 2);
             int best_d = 1e9, hit_pa = -1;
-            for (int pa = lo_a; pa <= hi_a; ++pa) {
+            if (pb + K2 <= Lb) for (int pa = lo_a; pa <= hi_a; ++pa) {
                 if (std::memcmp(out.bases.data() + pa, nxt.bases.data() + pb, (size_t)K2) == 0) {
                     int d = std::abs(pa - exp_pa);
                     if (d < best_d) { best_d = d; hit_pa = pa; }

@@ -193,7 +193,7 @@ struct PoaWorkspace {
     std::vector<int32_t> queue_buf;
     std::vector<int32_t> j_lo;
     std::vector<int32_t> j_hi;
-    std::vector<int32_t> row_off;
+    std::vector<int64_t> row_off;
     std::vector<int16_t> H;
     std::vector<int16_t> E;
     std::vector<int16_t> F;
@@ -398,7 +398,7 @@ public:
         ws.j_lo.resize(V);
         ws.j_hi.resize(V);
         ws.row_off.resize(V + 1);
-        int32_t total_cells = 0;
+        int64_t total_cells = 0;
         for (int32_t v = 0; v < V; ++v) {
             int32_t cj = (C > 1) ? (int32_t)(((int64_t)nodes[v].rank * L) / C) : 0;
             int32_t lo = std::max(0, cj - band);
@@ -408,7 +408,7 @@ public:
             ws.j_lo[v] = lo;
             ws.j_hi[v] = hi;
             ws.row_off[v] = total_cells;
-            total_cells += (hi - lo + 1);
+            total_cells += (int64_t)(hi - lo + 1);
         }
         ws.row_off[V] = total_cells;
 
@@ -418,13 +418,13 @@ public:
         constexpr int16_t GO = (int16_t)GAP_OPEN;
         constexpr int16_t GE = (int16_t)GAP_EXT;
 
-        if ((int32_t)ws.H.size() < total_cells) {
-            ws.H.resize(total_cells);
-            ws.E.resize(total_cells);
-            ws.F.resize(total_cells);
-            ws.bt_H_pred.resize(total_cells);
-            ws.bt_F_pred.resize(total_cells);
-            ws.bt_states.resize(total_cells);
+        if ((int64_t)ws.H.size() < total_cells) {
+            ws.H.resize((size_t)total_cells);
+            ws.E.resize((size_t)total_cells);
+            ws.F.resize((size_t)total_cells);
+            ws.bt_H_pred.resize((size_t)total_cells);
+            ws.bt_F_pred.resize((size_t)total_cells);
+            ws.bt_states.resize((size_t)total_cells);
         }
 
         ws.qcode.resize(L);
@@ -438,16 +438,16 @@ public:
         int16_t* __restrict bt_Fp = ws.bt_F_pred.data();
         uint8_t* __restrict bt_st = ws.bt_states.data();
 
-        auto cell_idx = [&](int32_t v, int32_t j) -> int32_t {
+        auto cell_idx = [&](int32_t v, int32_t j) -> int64_t {
             if (j < ws.j_lo[v] || j > ws.j_hi[v]) return -1;
-            return ws.row_off[v] + (j - ws.j_lo[v]);
+            return ws.row_off[v] + (int64_t)(j - ws.j_lo[v]);
         };
 
         for (int32_t ti = 0; ti < V; ++ti) {
             int32_t v = ws.topo[ti];
             int32_t lo = ws.j_lo[v];
             int32_t hi = ws.j_hi[v];
-            int32_t roff = ws.row_off[v];
+            int64_t roff = ws.row_off[v];
             int32_t row_len = hi - lo + 1;
             uint8_t vb = nodes[v].base;
             const auto& ins = nodes[v].in_edges;
@@ -483,7 +483,7 @@ public:
                 int32_t p = ins[0].to;
                 int32_t plo = ws.j_lo[p];
                 int32_t phi = ws.j_hi[p];
-                int32_t proff = ws.row_off[p];
+                int64_t proff = ws.row_off[p];
                 const int16_t* __restrict Hp = H + proff;
                 const int16_t* __restrict Ep = E + proff;
                 const int16_t* __restrict Fp = F + proff;
@@ -532,7 +532,7 @@ public:
                     int32_t p = ins[pi].to;
                     int32_t plo = ws.j_lo[p];
                     int32_t phi = ws.j_hi[p];
-                    int32_t proff = ws.row_off[p];
+                    int64_t proff = ws.row_off[p];
                     const int16_t* __restrict Hp = H + proff;
                     const int16_t* __restrict Ep = E + proff;
                     const int16_t* __restrict Fp = F + proff;
@@ -601,7 +601,7 @@ public:
         uint8_t best_st = 0;
         for (int32_t v = 0; v < V; ++v) {
             if (!nodes[v].out_edges.empty() && nodes[v].end_w == 0) continue;
-            int32_t c = cell_idx(v, L);
+            int64_t c = cell_idx(v, L);
             if (c < 0) continue;
             if (H[c] > best_sc) { best_sc = H[c]; best_v = v; best_st = 0; }
             if (E[c] > best_sc) { best_sc = E[c]; best_v = v; best_st = 1; }
@@ -615,7 +615,7 @@ public:
         uint8_t cur_st = best_st;
 
         while (cur_v >= 0 && cur_j > 0) {
-            int32_t c = cell_idx(cur_v, cur_j);
+            int64_t c = cell_idx(cur_v, cur_j);
             if (c < 0) break;
             if (cur_st == 0) {
                 ws.aligned_node[cur_j - 1] = cur_v;
@@ -873,7 +873,7 @@ static inline std::string run_window_poa(
     // 3. Deterministic canonical sort: highest precision first, closest to median length, then lex!
     //    (100% independent of input read order and OpenMP thread schedule!)
     std::sort(seqs.begin(), seqs.end(), [&](const PoaInputSeq& a, const PoaInputSeq& b) {
-        if (std::abs(a.precision - b.precision) > 1e-9) return a.precision > b.precision;
+        if (a.precision != b.precision) return a.precision > b.precision;
         int da = std::abs((int)a.seq.size() - med_len);
         int db = std::abs((int)b.seq.size() - med_len);
         if (da != db) return da < db;
@@ -1105,7 +1105,7 @@ static inline void extract_rle_canon_syncmers(
         }
     }
 
-    out.reserve((size_t)(n * 2 / W + 16));
+    out.reserve((size_t)n * 2 / (size_t)W + 16);
     uint32_t kf = 0, kr = 0;
     for (int i = 0; i < n; ++i) {
         uint32_t b = (uint32_t)base2code(rle_bases[i]) & 3u;
@@ -1140,8 +1140,8 @@ struct SeedPosting {
 
 struct SeedSpan {
     uint32_t key;
-    uint32_t beg;
-    uint32_t end;
+    uint64_t beg;
+    uint64_t end;
 };
 
 // Fast exact collinear chaining of (u_pos, v_pos) anchors (O(n) sparse DP)
@@ -1534,6 +1534,8 @@ static inline std::vector<std::pair<int32_t, int32_t>> build_hp_safe_windows(
     }
 
     auto snap_safe = [&](int32_t raw_target, int32_t lo_rle, int32_t hi_rle) -> int32_t {
+        hi_rle = std::clamp<int32_t>(hi_rle, 0, Lrle);
+        lo_rle = std::clamp<int32_t>(lo_rle, 0, hi_rle);
         auto it = std::lower_bound(raw_off.begin() + lo_rle, raw_off.begin() + hi_rle + 1, raw_target);
         int32_t p = (int32_t)(it - raw_off.begin());
         p = std::clamp(p, lo_rle, hi_rle);
@@ -1721,7 +1723,7 @@ static inline EcStats correct_long_reads_poa(
             while (j < postings.size() && postings[j].key == postings[i].key) ++j;
             uint64_t occ = (uint64_t)(j - i);
             if (occ >= 2 && occ <= max_repeat_occ) {
-                uint32_t beg = (uint32_t)thinned_postings.size();
+                uint64_t beg = (uint64_t)thinned_postings.size();
                 if (occ <= K_POST) {
                     thinned_postings.insert(thinned_postings.end(), postings.begin() + i, postings.begin() + j);
                 } else {
@@ -1763,7 +1765,7 @@ static inline EcStats correct_long_reads_poa(
                     std::sort(kept.begin(), kept.end());
                     thinned_postings.insert(thinned_postings.end(), kept.begin(), kept.end());
                 }
-                uint32_t end = (uint32_t)thinned_postings.size();
+                uint64_t end = (uint64_t)thinned_postings.size();
                 spans.push_back({postings[i].key, beg, end});
             }
             i = j;
@@ -1809,7 +1811,7 @@ static inline EcStats correct_long_reads_poa(
             for (const auto& sm : per_read_sm[u]) {
                 const SeedSpan* sp = find_span(sm.key);
                 if (!sp) continue;
-                for (uint32_t k = sp->beg; k < sp->end; ++k) {
+                for (uint64_t k = sp->beg; k < sp->end; ++k) {
                     const auto& p = thinned_postings[k];
                     int32_t v = (int32_t)(p.rid_ori >> 1);
                     if (v == u) continue;
@@ -2561,8 +2563,8 @@ static inline EcStats correct_long_reads_poa(
                     }
 
                     auto cmp_nb = [](const SpanNb& a, const SpanNb& b) {
-                        if (std::abs(a.prec - b.prec) > 1e-6) return a.prec > b.prec;
-                        if (std::abs(a.ident - b.ident) > 1e-6) return a.ident > b.ident;
+                        if (a.prec != b.prec) return a.prec > b.prec;
+                        if (a.ident != b.ident) return a.ident > b.ident;
                         return a.other_id < b.other_id;
                     };
                     std::sort(span_pos.begin(), span_pos.end(), cmp_nb);
@@ -2734,7 +2736,7 @@ static inline PolishPoaStats polish_contigs_poa(
         for (size_t i = 0; i < c_post.size(); ) {
             size_t j = i + 1;
             while (j < c_post.size() && c_post[j].key == c_post[i].key) ++j;
-            if (j - i <= 64) c_spans.push_back({c_post[i].key, (uint32_t)i, (uint32_t)j});
+            if (j - i <= 64) c_spans.push_back({c_post[i].key, (uint64_t)i, (uint64_t)j});
             i = j;
         }
         auto find_cspan = [&](uint32_t key) -> const SeedSpan* {
@@ -2954,7 +2956,7 @@ static inline PolishPoaStats polish_contigs_poa(
                 for (const auto& sm : rsm) {
                     const SeedSpan* sp = find_cspan(sm.key);
                     if (!sp) continue;
-                    for (uint32_t k = sp->beg; k < sp->end; ++k) {
+                    for (uint64_t k = sp->beg; k < sp->end; ++k) {
                         const auto& cp = c_post[k];
                         int32_t cid = (int32_t)(cp.rid_ori >> 1);
                         uint8_t cori = (uint8_t)(cp.rid_ori & 1u);
@@ -3230,7 +3232,7 @@ static inline PolishPoaStats polish_contigs_poa(
                     else pos_i.push_back(i);
                 }
                 auto cmp_sl = [&](size_t a, size_t b) {
-                    if (std::abs(slices[a].pseq.precision - slices[b].pseq.precision) > 1e-6)
+                    if (slices[a].pseq.precision != slices[b].pseq.precision)
                         return slices[a].pseq.precision > slices[b].pseq.precision;
                     size_t la = reads[slices[a].rid].seq.size();
                     size_t lb = reads[slices[b].rid].seq.size();
