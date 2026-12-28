@@ -63,6 +63,13 @@ struct RangeVotes {
     std::vector<Span> spans;
     std::vector<Exception> exceptions;
     Insertions insertions;
+    void swap(RangeVotes& o) noexcept {
+        spans.swap(o.spans);
+        exceptions.swap(o.exceptions);
+        insertions.obs.swap(o.insertions.obs);
+        insertions.bases.swap(o.insertions.bases);
+        insertions.runs.swap(o.insertions.runs);
+    }
 };
 
 using VoteMap = std::unordered_map<size_t, RangeVotes>;

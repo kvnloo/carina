@@ -52,6 +52,8 @@ static inline void omp_set_num_threads(int) {}
 #endif
 #include <zlib.h>
 
+#include "carina/carina_ext_store.hpp"
+
 namespace carina_short {
 
 namespace detail {
@@ -474,32 +476,7 @@ inline SpectralProfile calibrate_spectrum(const ReadPool& pool, int n_threads) {
     const KmerGeom g0 = KmerGeom::make(K0, 1);
 
     int T = std::max(1, n_threads);
-    std::vector<std::array<std::vector<uint64_t>, N_SHARDS>> tbufs(static_cast<size_t>(T));
-
-    #pragma omp parallel num_threads(T)
-    {
-        int tid = omp_get_thread_num();
-        auto& local = tbufs[static_cast<size_t>(tid)];
-        #pragma omp for schedule(dynamic, 4096)
-        for (size_t ri = 0; ri < sp.n_reads; ++ri) {
-            uint32_t rlen = pool.read_len(ri);
-            if (rlen < static_cast<uint32_t>(K0)) continue;
-            const uint8_t* ptr = pool.read_ptr(ri);
-            uint64_t fwd = 0, rc = 0;
-            int valid = 0;
-            for (uint32_t j = 0; j < rlen; ++j) {
-                uint8_t b = ptr[j];
-                if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
-                fwd = ((fwd << 2) | b) & g0.top_mask;
-                rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g0.top_shift);
-                if (++valid >= K0) {
-                    uint64_t ck = (fwd < rc) ? fwd : rc;
-                    local[static_cast<size_t>(mix64(ck) >> 56)].push_back(ck);
-                }
-            }
-        }
-    }
-
+    constexpr int SHARDS_PER_PASS = 32;
     constexpr uint32_t MAX_HIST = 4096;
     std::vector<std::array<uint64_t, MAX_HIST + 1>> thist(static_cast<size_t>(T));
     for (auto& h : thist) h.fill(0);
@@ -507,33 +484,63 @@ inline SpectralProfile calibrate_spectrum(const ReadPool& pool, int n_threads) {
     std::vector<uint64_t> t_over_mass(static_cast<size_t>(T), 0);
     std::vector<std::vector<uint64_t>> t_over_vals(static_cast<size_t>(T));
 
-    #pragma omp parallel for num_threads(T) schedule(dynamic, 4)
-    for (int sh = 0; sh < N_SHARDS; ++sh) {
-        int tid = omp_get_thread_num();
-        size_t sz = 0;
-        for (int t = 0; t < T; ++t) sz += tbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
-        std::vector<uint64_t> bucket;
-        bucket.reserve(sz);
-        for (int t = 0; t < T; ++t) {
-            auto& v = tbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)];
-            bucket.insert(bucket.end(), v.begin(), v.end());
-            std::vector<uint64_t>().swap(v);
-        }
-        std::sort(bucket.begin(), bucket.end());
-        size_t i = 0;
-        while (i < bucket.size()) {
-            size_t j = i + 1;
-            while (j < bucket.size() && bucket[j] == bucket[i]) ++j;
-            uint64_t c = static_cast<uint64_t>(j - i);
-            if (c <= MAX_HIST) thist[static_cast<size_t>(tid)][static_cast<size_t>(c)]++;
-            else {
-                t_over_cnt[static_cast<size_t>(tid)]++;
-                t_over_mass[static_cast<size_t>(tid)] += c;
-                t_over_vals[static_cast<size_t>(tid)].push_back(c);
+    for (int sb = 0; sb < N_SHARDS; sb += SHARDS_PER_PASS) {
+        const int se = std::min(N_SHARDS, sb + SHARDS_PER_PASS);
+        std::vector<std::array<std::vector<uint64_t>, SHARDS_PER_PASS>> tbufs(static_cast<size_t>(T));
+        #pragma omp parallel num_threads(T)
+        {
+            int tid = omp_get_thread_num();
+            auto& local = tbufs[static_cast<size_t>(tid)];
+            #pragma omp for schedule(dynamic, 4096)
+            for (size_t ri = 0; ri < sp.n_reads; ++ri) {
+                uint32_t rlen = pool.read_len(ri);
+                if (rlen < static_cast<uint32_t>(K0)) continue;
+                const uint8_t* ptr = pool.read_ptr(ri);
+                uint64_t fwd = 0, rc = 0;
+                int valid = 0;
+                for (uint32_t j = 0; j < rlen; ++j) {
+                    uint8_t b = ptr[j];
+                    if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
+                    fwd = ((fwd << 2) | b) & g0.top_mask;
+                    rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g0.top_shift);
+                    if (++valid >= K0) {
+                        uint64_t ck = (fwd < rc) ? fwd : rc;
+                        int sh = static_cast<int>(mix64(ck) >> 56);
+                        if (sh >= sb && sh < se) local[static_cast<size_t>(sh - sb)].push_back(ck);
+                    }
+                }
             }
-            i = j;
+        }
+        #pragma omp parallel for num_threads(T) schedule(dynamic, 1)
+        for (int sh = sb; sh < se; ++sh) {
+            int tid = omp_get_thread_num();
+            const size_t ls = static_cast<size_t>(sh - sb);
+            size_t sz = 0;
+            for (int t = 0; t < T; ++t) sz += tbufs[static_cast<size_t>(t)][ls].size();
+            std::vector<uint64_t> bucket;
+            bucket.reserve(sz);
+            for (int t = 0; t < T; ++t) {
+                auto& v = tbufs[static_cast<size_t>(t)][ls];
+                bucket.insert(bucket.end(), v.begin(), v.end());
+                std::vector<uint64_t>().swap(v);
+            }
+            std::sort(bucket.begin(), bucket.end());
+            size_t i = 0;
+            while (i < bucket.size()) {
+                size_t j = i + 1;
+                while (j < bucket.size() && bucket[j] == bucket[i]) ++j;
+                uint64_t c = static_cast<uint64_t>(j - i);
+                if (c <= MAX_HIST) thist[static_cast<size_t>(tid)][static_cast<size_t>(c)]++;
+                else {
+                    t_over_cnt[static_cast<size_t>(tid)]++;
+                    t_over_mass[static_cast<size_t>(tid)] += c;
+                    t_over_vals[static_cast<size_t>(tid)].push_back(c);
+                }
+                i = j;
+            }
         }
     }
+    carina::trim_heap();
 
     std::array<uint64_t, MAX_HIST + 1> hist{};
     hist.fill(0);
@@ -674,31 +681,6 @@ inline uint64_t correct_reads_solid_kmer(ReadPool& pool, const SpectralProfile& 
     const int T = std::max(1, n_threads);
     const size_t n_reads = pool.n_reads();
 
-    std::vector<std::array<std::vector<uint64_t>, N_SHARDS>> tbufs(static_cast<size_t>(T));
-    #pragma omp parallel num_threads(T)
-    {
-        int tid = omp_get_thread_num();
-        auto& local = tbufs[static_cast<size_t>(tid)];
-        #pragma omp for schedule(dynamic, 4096)
-        for (size_t ri = 0; ri < n_reads; ++ri) {
-            uint32_t rlen = pool.read_len(ri);
-            if (rlen < static_cast<uint32_t>(k_ec)) continue;
-            const uint8_t* ptr = pool.read_ptr(ri);
-            uint64_t fwd = 0, rc = 0;
-            int valid = 0;
-            for (uint32_t j = 0; j < rlen; ++j) {
-                uint8_t b = ptr[j];
-                if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
-                fwd = ((fwd << 2) | b) & g.top_mask;
-                rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g.top_shift);
-                if (++valid >= k_ec) {
-                    uint64_t ck = (fwd < rc) ? fwd : rc;
-                    local[static_cast<size_t>(mix64(ck) >> 56)].push_back(ck);
-                }
-            }
-        }
-    }
-
     const uint32_t c_weak = 2U;
     const uint32_t c_confirm = 3U;
 
@@ -718,42 +700,73 @@ inline uint64_t correct_reads_solid_kmer(ReadPool& pool, const SpectralProfile& 
         }
     };
     std::array<ECShard, N_SHARDS> table;
+    constexpr int SHARDS_PER_PASS = 32;
 
-    #pragma omp parallel for num_threads(T) schedule(dynamic, 4)
-    for (int sh = 0; sh < N_SHARDS; ++sh) {
-        size_t sz = 0;
-        for (int t = 0; t < T; ++t) sz += tbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
-        std::vector<uint64_t> bucket;
-        bucket.reserve(sz);
-        for (int t = 0; t < T; ++t) {
-            auto& v = tbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)];
-            bucket.insert(bucket.end(), v.begin(), v.end());
-            std::vector<uint64_t>().swap(v);
+    for (int sb = 0; sb < N_SHARDS; sb += SHARDS_PER_PASS) {
+        const int se = std::min(N_SHARDS, sb + SHARDS_PER_PASS);
+        std::vector<std::array<std::vector<uint64_t>, SHARDS_PER_PASS>> tbufs(static_cast<size_t>(T));
+        #pragma omp parallel num_threads(T)
+        {
+            int tid = omp_get_thread_num();
+            auto& local = tbufs[static_cast<size_t>(tid)];
+            #pragma omp for schedule(dynamic, 4096)
+            for (size_t ri = 0; ri < n_reads; ++ri) {
+                uint32_t rlen = pool.read_len(ri);
+                if (rlen < static_cast<uint32_t>(k_ec)) continue;
+                const uint8_t* ptr = pool.read_ptr(ri);
+                uint64_t fwd = 0, rc = 0;
+                int valid = 0;
+                for (uint32_t j = 0; j < rlen; ++j) {
+                    uint8_t b = ptr[j];
+                    if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
+                    fwd = ((fwd << 2) | b) & g.top_mask;
+                    rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g.top_shift);
+                    if (++valid >= k_ec) {
+                        uint64_t ck = (fwd < rc) ? fwd : rc;
+                        int sh = static_cast<int>(mix64(ck) >> 56);
+                        if (sh >= sb && sh < se) local[static_cast<size_t>(sh - sb)].push_back(ck);
+                    }
+                }
+            }
         }
-        std::sort(bucket.begin(), bucket.end());
-        std::vector<std::pair<uint64_t, uint32_t>> solid;
-        size_t i = 0;
-        while (i < bucket.size()) {
-            size_t j = i + 1;
-            while (j < bucket.size() && bucket[j] == bucket[i]) ++j;
-            uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(j - i, 1000000U));
-            if (cnt >= c_weak) solid.emplace_back(bucket[i], cnt);
-            i = j;
-        }
-        if (solid.empty()) continue;
-        uint32_t cap = 16;
-        while (cap < solid.size() * 2U) cap <<= 1U;
-        auto& ht = table[static_cast<size_t>(sh)];
-        ht.keys.assign(cap, 0xFFFFFFFFFFFFFFFFULL);
-        ht.vals.assign(cap, 0);
-        ht.mask = cap - 1U;
-        for (const auto& kv : solid) {
-            uint32_t pos = static_cast<uint32_t>(mix64(kv.first)) & ht.mask;
-            while (ht.keys[pos] != 0xFFFFFFFFFFFFFFFFULL) pos = (pos + 1U) & ht.mask;
-            ht.keys[pos] = kv.first;
-            ht.vals[pos] = kv.second;
+        #pragma omp parallel for num_threads(T) schedule(dynamic, 1)
+        for (int sh = sb; sh < se; ++sh) {
+            const size_t ls = static_cast<size_t>(sh - sb);
+            size_t sz = 0;
+            for (int t = 0; t < T; ++t) sz += tbufs[static_cast<size_t>(t)][ls].size();
+            std::vector<uint64_t> bucket;
+            bucket.reserve(sz);
+            for (int t = 0; t < T; ++t) {
+                auto& v = tbufs[static_cast<size_t>(t)][ls];
+                bucket.insert(bucket.end(), v.begin(), v.end());
+                std::vector<uint64_t>().swap(v);
+            }
+            std::sort(bucket.begin(), bucket.end());
+            std::vector<std::pair<uint64_t, uint32_t>> solid;
+            size_t i = 0;
+            while (i < bucket.size()) {
+                size_t j = i + 1;
+                while (j < bucket.size() && bucket[j] == bucket[i]) ++j;
+                uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(j - i, 1000000U));
+                if (cnt >= c_weak) solid.emplace_back(bucket[i], cnt);
+                i = j;
+            }
+            if (solid.empty()) continue;
+            uint32_t cap = 16;
+            while (cap < solid.size() * 2U) cap <<= 1U;
+            auto& ht = table[static_cast<size_t>(sh)];
+            ht.keys.assign(cap, 0xFFFFFFFFFFFFFFFFULL);
+            ht.vals.assign(cap, 0);
+            ht.mask = cap - 1U;
+            for (const auto& kv : solid) {
+                uint32_t pos = static_cast<uint32_t>(mix64(kv.first)) & ht.mask;
+                while (ht.keys[pos] != 0xFFFFFFFFFFFFFFFFULL) pos = (pos + 1U) & ht.mask;
+                ht.keys[pos] = kv.first;
+                ht.vals[pos] = kv.second;
+            }
         }
     }
+    carina::trim_heap();
 
     auto query_kmer = [&](const uint8_t* s, int pos) noexcept -> uint32_t {
         uint64_t fwd = 0, rc = 0;
@@ -1402,53 +1415,6 @@ inline BidirectedGraph build_dbg_round_impl(
     struct TaggedKmer { Kmer<NW> key; uint8_t src; };
     struct UtgKmer { Kmer<NW> key; float cov; };
 
-    std::vector<std::array<std::vector<TaggedKmer>, N_SHARDS>> rbufs(static_cast<size_t>(T));
-    #pragma omp parallel num_threads(T)
-    {
-        int tid = omp_get_thread_num();
-        auto& local = rbufs[static_cast<size_t>(tid)];
-        #pragma omp for schedule(dynamic, 4096)
-        for (size_t ri = 0; ri < n_reads; ++ri) {
-            uint32_t rlen = pool.read_len(ri);
-            if (rlen < static_cast<uint32_t>(k)) continue;
-            const uint8_t* ptr = pool.read_ptr(ri);
-
-            if (require_prev_verified) {
-                if (!has_spans) continue;
-                uint32_t b0 = clean_spans.spans[ri].beg;
-                uint32_t e0 = clean_spans.spans[ri].end;
-                if (e0 - b0 < static_cast<uint32_t>(k)) continue;
-                Kmer<NW> fwd, rc;
-                fwd.clear(); rc.clear();
-                int valid = 0;
-                for (uint32_t j = b0; j < e0; ++j) {
-                    uint8_t b = ptr[j];
-                    if (b >= 4) { valid = 0; fwd.clear(); rc.clear(); continue; }
-                    fwd.push_back(b, tbl.geom.top_mask);
-                    rc.push_front(static_cast<uint8_t>(b ^ 3U), tbl.geom.top_shift);
-                    if (++valid >= k) {
-                        Kmer<NW> ck = (fwd < rc) ? fwd : rc;
-                        local[static_cast<size_t>(ck.hash() >> 56)].push_back({ck, 1U});
-                    }
-                }
-            } else {
-                Kmer<NW> fwd, rc;
-                fwd.clear(); rc.clear();
-                int valid = 0;
-                for (uint32_t j = 0; j < rlen; ++j) {
-                    uint8_t b = ptr[j];
-                    if (b >= 4) { valid = 0; fwd.clear(); rc.clear(); continue; }
-                    fwd.push_back(b, tbl.geom.top_mask);
-                    rc.push_front(static_cast<uint8_t>(b ^ 3U), tbl.geom.top_shift);
-                    if (++valid >= k) {
-                        Kmer<NW> ck = (fwd < rc) ? fwd : rc;
-                        local[static_cast<size_t>(ck.hash() >> 56)].push_back({ck, 0U});
-                    }
-                }
-            }
-        }
-    }
-
     std::vector<std::array<std::vector<UtgKmer>, N_SHARDS>> ubufs(static_cast<size_t>(T));
     if (!prev_unitigs.empty()) {
         #pragma omp parallel num_threads(T)
@@ -1478,21 +1444,72 @@ inline BidirectedGraph build_dbg_round_impl(
     }
 
     std::array<std::vector<SolidKmerEntry<NW>>, N_SHARDS> sh_entries;
-    #pragma omp parallel for num_threads(T) schedule(dynamic, 4)
-    for (int sh = 0; sh < N_SHARDS; ++sh) {
-        size_t rsz = 0, usz = 0;
-        for (int t = 0; t < T; ++t) {
-            rsz += rbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
-            usz += ubufs[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
+    constexpr int SHARDS_PER_PASS = 32;
+    for (int sb = 0; sb < N_SHARDS; sb += SHARDS_PER_PASS) {
+        const int se = std::min(N_SHARDS, sb + SHARDS_PER_PASS);
+        std::vector<std::array<std::vector<TaggedKmer>, SHARDS_PER_PASS>> rbufs(static_cast<size_t>(T));
+        #pragma omp parallel num_threads(T)
+        {
+            int tid = omp_get_thread_num();
+            auto& local = rbufs[static_cast<size_t>(tid)];
+            #pragma omp for schedule(dynamic, 4096)
+            for (size_t ri = 0; ri < n_reads; ++ri) {
+                uint32_t rlen = pool.read_len(ri);
+                if (rlen < static_cast<uint32_t>(k)) continue;
+                const uint8_t* ptr = pool.read_ptr(ri);
+                if (require_prev_verified) {
+                    if (!has_spans) continue;
+                    uint32_t b0 = clean_spans.spans[ri].beg;
+                    uint32_t e0 = clean_spans.spans[ri].end;
+                    if (e0 - b0 < static_cast<uint32_t>(k)) continue;
+                    Kmer<NW> fwd, rc;
+                    fwd.clear(); rc.clear();
+                    int valid = 0;
+                    for (uint32_t j = b0; j < e0; ++j) {
+                        uint8_t b = ptr[j];
+                        if (b >= 4) { valid = 0; fwd.clear(); rc.clear(); continue; }
+                        fwd.push_back(b, tbl.geom.top_mask);
+                        rc.push_front(static_cast<uint8_t>(b ^ 3U), tbl.geom.top_shift);
+                        if (++valid >= k) {
+                            Kmer<NW> ck = (fwd < rc) ? fwd : rc;
+                            int sh = static_cast<int>(ck.hash() >> 56);
+                            if (sh >= sb && sh < se) local[static_cast<size_t>(sh - sb)].push_back({ck, 1U});
+                        }
+                    }
+                } else {
+                    Kmer<NW> fwd, rc;
+                    fwd.clear(); rc.clear();
+                    int valid = 0;
+                    for (uint32_t j = 0; j < rlen; ++j) {
+                        uint8_t b = ptr[j];
+                        if (b >= 4) { valid = 0; fwd.clear(); rc.clear(); continue; }
+                        fwd.push_back(b, tbl.geom.top_mask);
+                        rc.push_front(static_cast<uint8_t>(b ^ 3U), tbl.geom.top_shift);
+                        if (++valid >= k) {
+                            Kmer<NW> ck = (fwd < rc) ? fwd : rc;
+                            int sh = static_cast<int>(ck.hash() >> 56);
+                            if (sh >= sb && sh < se) local[static_cast<size_t>(sh - sb)].push_back({ck, 0U});
+                        }
+                    }
+                }
+            }
         }
-        std::vector<TaggedKmer> rb;
-        rb.reserve(rsz);
-        for (int t = 0; t < T; ++t) {
-            auto& v = rbufs[static_cast<size_t>(t)][static_cast<size_t>(sh)];
-            rb.insert(rb.end(), v.begin(), v.end());
-            std::vector<TaggedKmer>().swap(v);
-        }
-        std::sort(rb.begin(), rb.end(), [](const TaggedKmer& a, const TaggedKmer& b) { return a.key < b.key; });
+        #pragma omp parallel for num_threads(T) schedule(dynamic, 1)
+        for (int sh = sb; sh < se; ++sh) {
+            const size_t ls = static_cast<size_t>(sh - sb);
+            size_t rsz = 0, usz = 0;
+            for (int t = 0; t < T; ++t) {
+                rsz += rbufs[static_cast<size_t>(t)][ls].size();
+                usz += ubufs[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
+            }
+            std::vector<TaggedKmer> rb;
+            rb.reserve(rsz);
+            for (int t = 0; t < T; ++t) {
+                auto& v = rbufs[static_cast<size_t>(t)][ls];
+                rb.insert(rb.end(), v.begin(), v.end());
+                std::vector<TaggedKmer>().swap(v);
+            }
+            std::sort(rb.begin(), rb.end(), [](const TaggedKmer& a, const TaggedKmer& b) { return a.key < b.key; });
 
         std::vector<UtgKmer> ub;
         ub.reserve(usz);
@@ -1535,7 +1552,9 @@ inline BidirectedGraph build_dbg_round_impl(
                 out.push_back({cur_k, rcnt, cov, flags});
             }
         }
+        }
     }
+    carina::trim_heap();
 
     uint32_t total_n = 0;
     for (int sh = 0; sh < N_SHARDS; ++sh) {
@@ -1820,20 +1839,20 @@ inline bool similar_bubble_seqs(const std::string& a, const std::string& b, doub
     return prev[lb] <= band;
 }
 
-inline bool is_error_bubble_minor(double cov_major, double cov_minor) noexcept {
+// Can the reads of the lesser arm of a bubble be those of the greater one with an error? Of `cov_major` reads
+// cov_major * err_rate / 3 are expected to have the same wrong base at a site. That is a mean over all sites; the rate
+// at any one is not known, and given its mean alone it is distributed exponentially (maximum entropy). Poisson counts
+// at such rates are geometric: P(at least m) = (mean / (1 + mean))^m. There are three wrong bases at each of `sites`.
+// The arm is an error unless less than one of all these would be read so often by chance. All depths are of reads.
+inline bool is_error_bubble_minor(double cov_major, double cov_minor, double err_rate, double sites) noexcept {
     if (cov_minor <= 0.0) return true;
     if (cov_minor >= cov_major) return false;
-    double tot = cov_major + cov_minor;
-    double f = cov_minor / tot;
-    if (f >= 0.20) return false;
-    double scale = (tot > 80.0) ? (80.0 / tot) : 1.0;
-    double a = cov_major * scale;
-    double b = cov_minor * scale;
-    double llr = b * std::log(10.0) + a * std::log(0.5 / 0.95);
-    return llr < -4.605;
+    const double mean = cov_major * err_rate / 3.0;
+    return std::log(3.0 * std::max(1.0, sites)) - cov_minor * std::log1p(1.0 / mean) >= 0.0;
 }
 
-inline void simplify_dbg(BidirectedGraph& G, bool is_final_round) {
+// `reads_per_word`: how many reads there are over a place for each that has a whole word of k bases there.
+inline void simplify_dbg(BidirectedGraph& G, bool is_final_round, double err_rate, double reads_per_word) {
     if (G.unitigs.empty()) return;
     const int k = G.k;
     const int ov = k - 1;
@@ -1890,6 +1909,8 @@ inline void simplify_dbg(BidirectedGraph& G, bool is_final_round) {
         // (b) Error-only bubble popping (1-hop & 2-hop, strictly diploid-safe!)
         const uint32_t max_bub_len = static_cast<uint32_t>(2 * k + 80);
         const size_t D = 2 * U;
+        double sites = 0.0; // distinct k-mers
+        for (const auto& u : G.unitigs) sites += static_cast<double>(u.seq.size()) - static_cast<double>(ov);
         for (size_t s = 0; s < D; ++s) {
             if (!alive[s >> 1] || G.out_adj[s].size() < 2) continue;
             struct Arm { uint32_t d1, d2, sink, len; float cov; };
@@ -1942,7 +1963,7 @@ inline void simplify_dbg(BidirectedGraph& G, bool is_final_round) {
                             if (!alive[arms[maj].d1 >> 1]) continue;
                             if (arms[maj].d2 != 0xFFFFFFFFU && !alive[arms[maj].d2 >> 1]) continue;
                             if ((arms[maj].d1 >> 1) == (arms[m].d1 >> 1)) continue;
-                            if (!is_error_bubble_minor(arms[maj].cov, arms[m].cov)) continue;
+                            if (!is_error_bubble_minor(reads_per_word * arms[maj].cov, reads_per_word * arms[m].cov, err_rate, sites)) continue;
                             if (similar_bubble_seqs(arm_seq(arms[maj]), sm_seq, 0.12)) {
                                 alive[arms[m].d1 >> 1] = 0;
                                 removed++;
@@ -1971,29 +1992,30 @@ inline void simplify_dbg(BidirectedGraph& G, bool is_final_round) {
 
             // Pure local relative-coverage cross-link check (no global lam1x ceiling!):
             // Prunes low-ratio error cross-links at BOTH 30x and 50,000x without harming lower-depth replicons.
-            bool left_has_strong = true;
-            for (uint32_t p : G.in_adj[d]) {
-                if (!alive[p >> 1]) continue;
-                float best_alt = 0.0f;
-                for (uint32_t sib : G.out_adj[p]) {
-                    if ((sib >> 1) != u && alive[sib >> 1]) best_alt = std::max(best_alt, G.cov_dir(sib));
+            // A cross-link leads from one sequence to another. What leaves a sequence and comes back to it beside one
+            // stronger unitig is a version of that one: an error only if it is read as rarely as errors are.
+            // So is what leads from one strain to another that is not eight times as deep: a read of the one with the
+            // base of the other where they differ. Without it both strains still go on.
+            struct Side { bool strong = true, all = true; float least = 0.0f; uint32_t beside = 0xFFFFFFFFU; };
+            auto look = [&](const std::vector<uint32_t>& ends, const std::vector<std::vector<uint32_t>>& back) {
+                Side side;
+                for (uint32_t p : ends) {
+                    if (!alive[p >> 1]) continue;
+                    float best_alt = 0.0f;
+                    for (uint32_t sib : back[p]) {
+                        if ((sib >> 1) != u && alive[sib >> 1] && G.cov_dir(sib) > best_alt) { best_alt = G.cov_dir(sib); side.beside = sib; }
+                    }
+                    side.strong = side.strong && best_alt >= std::max(cov_u * 8.0f, 3.0f);
+                    side.all = side.all && best_alt > 0.0f;
+                    side.least = side.least > 0.0f ? std::min(side.least, best_alt) : best_alt;
                 }
-                if (best_alt < std::max(cov_u * 8.0f, 3.0f)) {
-                    left_has_strong = false; break;
-                }
-            }
-            bool right_has_strong = true;
-            for (uint32_t q : G.out_adj[d]) {
-                if (!alive[q >> 1]) continue;
-                float best_alt = 0.0f;
-                for (uint32_t sib : G.in_adj[q]) {
-                    if ((sib >> 1) != u && alive[sib >> 1]) best_alt = std::max(best_alt, G.cov_dir(sib));
-                }
-                if (best_alt < std::max(cov_u * 8.0f, 3.0f)) {
-                    right_has_strong = false; break;
-                }
-            }
-            if (left_has_strong && right_has_strong) { alive[u] = 0; removed++; }
+                return side;
+            };
+            const Side left = look(G.in_adj[d], G.out_adj), right = look(G.out_adj[d], G.in_adj);
+            const bool one_each = G.in_adj[d].size() == 1 && G.out_adj[d].size() == 1;
+            const bool version = one_each && left.beside == right.beside && left.beside != 0xFFFFFFFFU;
+            const bool error = one_each && left.all && right.all && is_error_bubble_minor(reads_per_word * std::max(left.least, right.least), reads_per_word * cov_u, err_rate, sites);
+            if (version ? left.strong && right.strong && error : (left.strong && right.strong) || error) { alive[u] = 0; removed++; }
         }
 
         if (removed == 0) break;
@@ -2413,6 +2435,117 @@ inline size_t collapse_unphasable_bubbles(BidirectedGraph& G, size_t max_bridge_
     return total_popped;
 }
 
+inline void sort_contigs(std::vector<std::string>& contigs) {
+    std::sort(contigs.begin(), contigs.end(), [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return a.size() > b.size();
+        return a < b;
+    });
+    contigs.erase(std::unique(contigs.begin(), contigs.end()), contigs.end());
+}
+
+// Two strains of unlike abundance: where they differ the graph has two arms, and the deeper one is always of the more
+// abundant strain, however far apart these places are. (The two alleles of a diploid genome are equally deep.)
+// Of every oriented unitig from which two such arms lead to one other: these.
+// That two arms are unlike is told by the reads on them, `words_per_read` k-mers each: the likelihood ratio of two Poisson
+// depths against a common one, with a mistake among all arms expected in less than one graph of 20. Around a repeat the
+// depth of an arm is the number of its copies: that says nothing about strains.
+struct StrainArms {
+    static constexpr uint32_t kNone = 0xFFFFFFFFU;
+    struct Fork { uint32_t more = kNone, less = kNone, sink = kNone; };
+    std::vector<Fork> at;
+    size_t n = 0; // each is there twice, once on either strand
+
+    bool has(uint32_t d) const { return at[d].sink != kNone; }
+};
+inline StrainArms find_strain_arms(const BidirectedGraph& G, double words_per_read) {
+    const size_t D = 2 * G.n_unitigs(), ov = static_cast<size_t>(G.k - 1);
+    StrainArms arms;
+    arms.at.resize(D);
+    for (size_t s = 0; s < D; ++s) {
+        if (G.out_adj[s].size() != 2) continue;
+        uint32_t a = G.out_adj[s][0], b = G.out_adj[s][1];
+        if (G.in_adj[a].size() != 1 || G.out_adj[a].size() != 1 || G.in_adj[b].size() != 1 || G.out_adj[b].size() != 1) continue;
+        const uint32_t sink = G.out_adj[a][0];
+        if (G.out_adj[b][0] != sink || G.in_adj[sink].size() != 2) continue;
+        const uint32_t us = static_cast<uint32_t>(s >> 1), ut = sink >> 1;
+        if ((a >> 1) == (b >> 1) || us == ut || us == (a >> 1) || us == (b >> 1) || ut == (a >> 1) || ut == (b >> 1)) continue;
+        // However long they are: where the strains differ more often than once in k bases, one arm holds several differences.
+        if (!similar_bubble_seqs(G.seq_dir(a), G.seq_dir(b), 0.12)) continue;
+        if (G.cov_dir(b) > G.cov_dir(a)) std::swap(a, b);
+        arms.at[s] = {a, b, sink};
+        ++arms.n;
+    }
+    // Where another way joins the sequence beside a fork, that is a repeat.
+    auto plain_beyond = [&](uint32_t d) { return G.out_adj[d].size() <= 1 || arms.has(d); };
+    auto places = [&](uint32_t d) { return static_cast<double>(G.len_dir(d) - ov); };
+    auto reads = [&](uint32_t d) { return std::max(1e-9, G.cov_dir(d) * places(d) / words_per_read); };
+    std::vector<uint8_t> told(D, 0);
+    for (uint32_t s = 0; s < D; ++s) {
+        if (!arms.has(s) || !plain_beyond(s ^ 1U) || !plain_beyond(arms.at[s].sink)) continue;
+        const uint32_t a = arms.at[s].more, b = arms.at[s].less;
+        const double depth = (reads(a) + reads(b)) / (places(a) + places(b)); // if it is the same on both
+        const double unlike = reads(a) * std::log(reads(a) / (places(a) * depth)) + reads(b) * std::log(reads(b) / (places(b) * depth));
+        told[s] = unlike > std::log(20.0 * 0.5 * static_cast<double>(arms.n));
+    }
+    for (uint32_t s = 0; s < D; ++s) if (!told[s]) arms.at[s] = {};
+    return arms;
+}
+// The lesser of the two arms after `s`, or a run of them that ends before `sink`, with up to so many bases of what is
+// before and after it. No other way leads there, so that is what every molecule with this arm has.
+inline std::string with_flanks(const BidirectedGraph& G, uint32_t s, const std::string& run, uint32_t sink, size_t more) {
+    const size_t ov = static_cast<size_t>(G.k - 1);
+    const std::string left = G.seq_dir(s), right = G.seq_dir(sink);
+    const size_t l = std::min(more, left.size() - ov);
+    return canonical_str(left.substr(left.size() - ov - l, l) + run + right.substr(ov, more));
+}
+inline double mean_words_per_read(const ReadPool& pool, int k) {
+    double words = 0.0, reads = 0.0;
+    for (size_t ri = 0; ri < pool.n_reads(); ++ri) if (pool.read_len(ri) >= static_cast<uint32_t>(k)) { words += static_cast<double>(pool.read_len(ri)) - k + 1; reads += 1.0; }
+    return std::max(1.0, words / std::max(1.0, reads));
+}
+// For the graph of the next, longer k: the lesser arms with all words that contain one of theirs of this k. A strain that is
+// read rarely does not show all of these in one read each, and would be broken there.
+inline std::vector<Unitig> strain_arms_for(const BidirectedGraph& G, int next_k, double words_per_read) {
+    const StrainArms arms = find_strain_arms(G, words_per_read);
+    std::vector<Unitig> out;
+    for (uint32_t s = 0; s < arms.at.size(); ++s) {
+        if (!arms.has(s) || s > (arms.at[s].sink ^ 1U)) continue;
+        Unitig u;
+        u.seq = with_flanks(G, s, G.seq_dir(arms.at[s].less), arms.at[s].sink, static_cast<size_t>(next_k - G.k));
+        u.cov = G.cov_dir(arms.at[s].less);
+        out.push_back(std::move(u));
+    }
+    return out;
+}
+// At the end: the deeper arms go on as one sequence, and the others are taken out of the graph and returned, those that
+// reads show to follow each other (`seen_together`) as one, each with something of its flanks if it is shorter than `min_len`.
+template <class Seen>
+inline std::vector<std::string> part_strains(BidirectedGraph& G, size_t min_len, double words_per_read, const Seen& seen_together) {
+    const StrainArms arms = find_strain_arms(G, words_per_read);
+    std::vector<std::string> apart;
+    std::vector<uint8_t> alive(G.n_unitigs(), 1);
+    // Does the arm before `d`, a unitig between two forks, go on as the one after it?
+    auto goes_on = [&](uint32_t d) { return arms.has(d) && arms.has(d ^ 1U) && seen_together(arms.at[d ^ 1U].less ^ 1U, d, arms.at[d].less); };
+    auto follow = [&](uint32_t first) {
+        std::string run;
+        for (uint32_t s = first; ; s = arms.at[s].sink) {
+            if (s != first) run.append(G.seq_dir(s), static_cast<size_t>(G.k - 1));
+            const std::string arm = G.seq_dir(arms.at[s].less);
+            run.append(arm, run.empty() ? 0 : static_cast<size_t>(G.k - 1));
+            alive[arms.at[s].less >> 1] = 0;
+            const uint32_t sink = arms.at[s].sink;
+            if (goes_on(sink) && alive[arms.at[sink].less >> 1]) continue;
+            apart.push_back(with_flanks(G, first, run, sink, run.size() < min_len ? (min_len - run.size() + 1) / 2 : 0));
+            return;
+        }
+    };
+    for (const bool closed : {false, true}) { // from the first of a run; or from any, if it is a circle
+        for (uint32_t s = 0; s < arms.at.size(); ++s) if (arms.has(s) && alive[arms.at[s].less >> 1] && (closed || !goes_on(s))) follow(s);
+    }
+    if (!apart.empty()) G.compact(alive);
+    return apart;
+}
+
 inline ContigResult resolve_repeats_expander(
     const ReadPool& pool,
     BidirectedGraph G,
@@ -2607,8 +2740,13 @@ inline ContigResult resolve_repeats_expander(
         size_t span_lim = ins.valid
             ? static_cast<size_t>(std::ceil(ins.mu + 2.5 * ins.sigma))
             : static_cast<size_t>(std::max(300, 3 * k));
-        if (collapse_unphasable_bubbles(G, span_lim) > 0) {
-            return resolve_repeats_expander(pool, std::move(G), n_threads, false);
+        const std::vector<std::string> strain = part_strains(G, static_cast<size_t>(std::max(200, k + 1)), mean_words_per_read(pool, k),
+            [&](uint32_t before, uint32_t between, uint32_t after) { return query_sr_triple(before, between, after) >= 2; });
+        if (collapse_unphasable_bubbles(G, span_lim) > 0 || !strain.empty()) {
+            res = resolve_repeats_expander(pool, std::move(G), n_threads, false);
+            res.contigs.insert(res.contigs.end(), strain.begin(), strain.end());
+            sort_contigs(res.contigs);
+            return res;
         }
     }
 
@@ -3830,11 +3968,7 @@ inline ContigResult resolve_repeats_expander(
     for (auto& s : res.contigs) if (s.size() >= min_emit_len) filtered.push_back(std::move(s));
     if (!filtered.empty()) res.contigs = std::move(filtered);
 
-    std::sort(res.contigs.begin(), res.contigs.end(), [](const std::string& a, const std::string& b) {
-        if (a.size() != b.size()) return a.size() > b.size();
-        return a < b;
-    });
-    res.contigs.erase(std::unique(res.contigs.begin(), res.contigs.end()), res.contigs.end());
+    sort_contigs(res.contigs);
     return res;
 }
 
@@ -3882,8 +4016,7 @@ inline void write_gfa(const std::string& path, const std::vector<std::string>& c
 // Public Entry Point
 // ============================================================================
 inline int assemble_short_multik(
-    const std::string& fq1,
-    const std::string& fq2,
+    detail::ReadPool pool,
     const std::string& out_fa,
     const std::string& out_gfa,
     const std::string& out_stats,
@@ -3896,10 +4029,6 @@ inline int assemble_short_multik(
 
     n_threads = std::max(1, n_threads);
     omp_set_num_threads(n_threads);
-
-    detail::ReadPool pool;
-    int io_rc = detail::load_read_pool(fq1, fq2, pool);
-    if (io_rc != 0) return io_rc;
 
     detail::SpectralProfile sp = detail::calibrate_spectrum(pool, n_threads);
     if (sp.is_null_noise || sp.k_ladder.empty()) {
@@ -3931,7 +4060,7 @@ inline int assemble_short_multik(
               << " bases (" << std::setprecision(2) << elapsed() << "s)\n";
 
     detail::BidirectedGraph G;
-    std::vector<detail::Unitig> prev_unitigs;
+    std::vector<detail::Unitig> prev_unitigs, rare_arms;
     detail::ReadCleanSpans clean_spans;
     int prev_k = 0;
 
@@ -3941,13 +4070,16 @@ inline int assemble_short_multik(
         uint32_t min_solid_k = (ri == 0) ? sp.min_solid_k0 : 2U;
         float cov_scale = (ri == 0) ? 1.0f : static_cast<float>(sp.avail_k[ri] / std::max(1.0, sp.avail_k[ri - 1]));
 
+        const double words = detail::mean_words_per_read(pool, k), reads_per_word = (words + k - 1) / words;
+
         if (ri > 0 && !prev_unitigs.empty()) {
             clean_spans = detail::find_clean_read_spans(pool, prev_unitigs, prev_k, k, n_threads);
         }
 
+        prev_unitigs.insert(prev_unitigs.end(), rare_arms.begin(), rare_arms.end());
         G = detail::build_dbg_round(pool, prev_unitigs, clean_spans, k, min_solid_k, (ri > 0), cov_scale, n_threads);
         size_t pre_u = G.n_unitigs();
-        detail::simplify_dbg(G, is_final);
+        detail::simplify_dbg(G, is_final, sp.est_err_rate, reads_per_word);
 
         // At k0: run first-principles dead-end-to-dead-end mercy k-mer bridging!
         size_t n_mercy = 0;
@@ -3960,7 +4092,7 @@ inline int assemble_short_multik(
                 detail::ReadPool empty_pool;
                 detail::ReadCleanSpans empty_spans;
                 G = detail::build_dbg_round(empty_pool, comb, empty_spans, k, 1U, false, 1.0f, n_threads);
-                detail::simplify_dbg(G, is_final);
+                detail::simplify_dbg(G, is_final, sp.est_err_rate, reads_per_word);
             }
         }
 
@@ -3974,6 +4106,8 @@ inline int assemble_short_multik(
 
         prev_unitigs = G.unitigs;
         prev_k = k;
+        rare_arms.clear();
+        if (!is_final) rare_arms = detail::strain_arms_for(G, sp.k_ladder[ri + 1], words);
     }
 
     detail::ContigResult res = detail::resolve_repeats_expander(pool, G, n_threads);
@@ -4024,6 +4158,59 @@ inline int assemble_short_multik(
            << "}\n";
     }
     return 0;
+}
+
+// From files: `fq2` holds the mates of `fq1`, or is empty.
+inline int assemble_short_multik(
+    const std::string& fq1,
+    const std::string& fq2,
+    const std::string& out_fa,
+    const std::string& out_gfa,
+    const std::string& out_stats,
+    int n_threads = 16)
+{
+    detail::ReadPool pool;
+    if (const int io_rc = detail::load_read_pool(fq1, fq2, pool); io_rc != 0) return io_rc;
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads);
+}
+
+// The reads of several files that are shorter than `long_from`; in the last file and in `fq2` they are mates. In place of
+// a longer read its mate has an empty one.
+inline int assemble_short_part(
+    const std::vector<std::string>& files,
+    const std::string& fq2,
+    size_t long_from,
+    const std::string& out_fa,
+    const std::string& out_gfa,
+    const std::string& out_stats,
+    int n_threads = 16)
+{
+    detail::ReadPool pool;
+    auto load = [&](const std::string& path, detail::ReadPool& into, bool keep_place) {
+        const bool ok = carina_ext::visit_reads(path, [&](std::string&& s, std::string&&) {
+            const bool take = s.size() < long_from;
+            if (take) for (const char c : s) into.bases.push_back(detail::char_to_base(c));
+            if (take || keep_place) into.offsets.push_back(into.bases.size());
+            return true;
+        });
+        if (!ok) std::cerr << "[ERROR] Cannot open or parse input file: " << path << "\n";
+        return ok;
+    };
+    pool.offsets.push_back(0);
+    pool.is_paired = !fq2.empty();
+    auto append = [&](const detail::ReadPool& from, size_t i) {
+        pool.bases.insert(pool.bases.end(), from.read_ptr(i), from.read_ptr(i) + from.read_len(i));
+        pool.offsets.push_back(pool.bases.size());
+    };
+    if (pool.is_paired) {
+        detail::ReadPool mates[2];
+        for (auto& m : mates) m.offsets.push_back(0);
+        if (!load(files.back(), mates[0], true) || !load(fq2, mates[1], true)) return 2;
+        pool.n_pairs = std::min(mates[0].n_reads(), mates[1].n_reads());
+        for (size_t i = 0; i < pool.n_pairs; ++i) for (const auto& m : mates) append(m, i);
+    }
+    for (size_t f = 0; f + (pool.is_paired ? 1 : 0) < files.size(); ++f) if (!load(files[f], pool, false)) return 2;
+    return assemble_short_multik(std::move(pool), out_fa, out_gfa, out_stats, n_threads);
 }
 
 } // namespace carina_short

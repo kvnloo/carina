@@ -130,6 +130,7 @@ struct OvlGraph {
     std::vector<float> hap_depth;
     std::vector<float> tot_depth;
     std::vector<float> compat_depth;
+    std::vector<float> span_compat_depth;
     std::vector<float> med_kmer_occ;
     std::vector<ListedShare> listed;     // sorted by read end; none where the index lists every overlap
     double idx_med_occ = 0.0;
@@ -224,7 +225,14 @@ struct OvlGraph {
     }
 };
 
+// Reads per read length over one copy of a sequence, and over all copies at one locus.
+struct LocusScale {
+    double depth = 0.0, locus = 0.0;
+    bool operator==(const LocusScale&) const = default;
+};
+
 // Unitig-graph view exported to ONT-UL (--ul) and Hi-C (--h1/--h2) phasing hooks.
+
 enum class CopyClass : uint8_t {
     ONE_N = 1,
     TWO_N = 2,

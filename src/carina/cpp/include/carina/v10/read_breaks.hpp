@@ -107,7 +107,7 @@ private:
 
     // Of K reads that are of one copy, this one and those that go on with it: 1 or 2, 3 or 4, 5 to 8, 9 to 16 and so on.
     static constexpr size_t kOctaves = 32;
-    static size_t octave(int32_t others) { return (size_t)std::max(0, std::bit_width((uint32_t)others) - 1); }
+    static size_t octave(int32_t others) { return (size_t)std::max<int>(0, (int)std::bit_width((uint32_t)others) - 1); }
     static double width(size_t octave) { return octave == 0 ? 2.0 : std::ldexp(1.0, (int)octave); }
 
     struct Rates { // events in all reads

@@ -1178,6 +1178,51 @@ struct HicKmerIndex {
     }
 };
 
+// Where the doubletons of two sequences lie on them. Of a large genome a sample by hash, one word in `stride` (a power of two), so that
+// no more than kMostPlaces are held at once.
+inline std::vector<origin::SharedWord> shared_words(const std::vector<HicKmerIndex::Source>& sources, [[maybe_unused]] int threads, int64_t& stride) {
+    constexpr uint64_t kMostPlaces = uint64_t{1} << 23;
+    uint64_t total_bp = 0;
+    for (const auto& s : sources) total_bp += s.seq->size();
+    for (stride = 1; total_bp / (uint64_t)stride > kMostPlaces; stride *= 2) {}
+    struct Place { uint64_t key; uint32_t contig; bool reverse; int64_t at; };
+    std::vector<Place> places;
+    #pragma omp parallel num_threads(threads)
+    {
+        std::vector<Place> mine;
+        #pragma omp for schedule(dynamic, 1) nowait
+        for (size_t u = 0; u < sources.size(); ++u) {
+            const std::string& s = *sources[u].seq;
+            uint64_t xf = 0, xr = 0;
+            int l = 0;
+            for (size_t p = 0; p < s.size(); ++p) {
+                const int c = encode_base_strict(s[p]);
+                if (c < 0) { l = 0; xf = 0; xr = 0; continue; }
+                xf = ((xf << 2) | static_cast<uint64_t>(c)) & HIC_K_MASK;
+                xr = (xr >> 2) | (static_cast<uint64_t>(3 - c) << HIC_K_SHIFT);
+                if (++l < HIC_K) continue;
+                const uint64_t key = carina_ext::TrioYakFilter::yak_hash64(std::min(xf, xr), HIC_K_MASK);
+                if ((key & (uint64_t)(stride - 1)) == 0u) mine.push_back({key, static_cast<uint32_t>(u), xf > xr, (int64_t)p + 1 - HIC_K});
+            }
+        }
+        #pragma omp critical(carina_shared_words)
+        places.insert(places.end(), mine.begin(), mine.end());
+    }
+    std::sort(places.begin(), places.end(), [](const Place& a, const Place& b) { return std::tie(a.key, a.contig, a.at) < std::tie(b.key, b.contig, b.at); });
+    std::vector<origin::SharedWord> words;
+    for (size_t i = 0, j = 0; i < places.size(); i = j) {
+        while (j < places.size() && places[j].key == places[i].key) ++j;
+        const Place &a = places[i], &b = places[j - 1];
+        if (j - i != 2 || a.contig == b.contig) continue;
+        const bool opposite = a.reverse != b.reverse;
+        words.push_back({a.contig, b.contig, opposite, a.at, opposite ? (int64_t)sources[b.contig].seq->size() - HIC_K - b.at : b.at});
+    }
+    std::sort(words.begin(), words.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.u, a.v, a.opposite, a.u_at, a.v_at) < std::tie(b.u, b.v, b.opposite, b.u_at, b.v_at);
+    });
+    return words;
+}
+
 // Mate direction is needed for the null, not for the edge census.
 inline uint64_t undirected_edges(const std::vector<std::pair<uint64_t,uint32_t>>& counts) {
     uint64_t n = 0;
@@ -1490,7 +1535,15 @@ inline bool phase_haplotypes_with_hic(
         }
         Index::PairTables::value_type().swap(part);
     }
-    st.n_allelic_edges = counts.size();
+    std::vector<int64_t> lengths;
+    for (const auto& contig : one_n) lengths.push_back((int64_t)contig.len);
+    int64_t stride = 1;
+    const auto words = hook_detail::shared_words(sources, T, stride);
+    const origin::Shares alleles = origin::allelic_shares(lengths, counts, words, hook_detail::HIC_K, stride);
+    for (const auto& [pair, count] : counts) {
+        const auto share = alleles.find(pair);
+        st.n_allelic_edges += share == alleles.end() || (double)count[0] * share->second[0] + (double)count[1] * share->second[1] >= 1.0;
+    }
 
     std::vector<int8_t> initial(M);
     std::map<size_t, size_t> first_port;
@@ -1504,7 +1557,7 @@ inline bool phase_haplotypes_with_hic(
             first_port.emplace(id, 2 * i + (turn != rec.turned));
         }
     }
-    auto graph = origin::sequence_links(M, terminal_span, first_port, counts);
+    auto graph = origin::sequence_links(M, terminal_span, first_port, counts, alleles);
     counts.clear();
 
     // 3. Stream paired (R1, R2) Hi-C reads against the unique occ==1 k=31 index (bounded 32 MiB buffer!)

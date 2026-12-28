@@ -45,25 +45,15 @@ static inline HpcSeedParams calibrate_hpc_seed(
     int max_k = 51
 ) {
     constexpr int kMinK = 15;             // minimum odd K for unique short-read anchoring
-    constexpr double kCollisionTarget = 1e-4; // pairwise random-collision probability target
-    constexpr double kSurvLogBudget = 0.75;   // -ln(exp(-0.75)) survival budget across a K-mer
-    constexpr double kApproxCov = 30.0;       // nominal diploid coverage scale for G estimate
-    constexpr double kMinGenome = 1e6;        // baseline effective genome size for collision bound
-    constexpr double kEpsFloor = 1e-6;        // numerical floor preventing division by zero
+    constexpr double kSurvLogBudget = 0.75; // -ln(exp(-0.75)) survival budget across a K-mer
+    constexpr double kEpsFloor = 1e-6;    // numerical floor preventing division by zero
 
     const int cap_k = std::max(kMinK, std::min(max_k, 51));
-    const double g_est = std::max(kMinGenome, (double)total_rle_bases / kApproxCov);
-    const double need_space = g_est / (2.0 * kCollisionTarget);
-    const int k_coll = 1 + (int)std::ceil(std::log(need_space) / std::log(3.0));
-
     const double eps_eff = std::max(kEpsFloor, std::min(emp_eps_hpc, 0.5));
     const double neg_log_surv = std::max(kEpsFloor, -std::log(std::max(kEpsFloor, 1.0 - 2.0 * eps_eff)));
     const int k_surv = (int)std::floor(kSurvLogBudget / neg_log_surv);
 
-    int K = std::min(cap_k, std::max(k_coll, k_surv));
-    if (K > k_surv) K = k_surv;
-    if (K < kMinK) K = kMinK;
-    if (K > cap_k) K = cap_k;
+    int K = std::clamp(k_surv, kMinK, cap_k);
     if ((K & 1) == 0) K = (K > kMinK) ? (K - 1) : kMinK;
 
     // Smooth logarithmic scaling of minimizer window W with corpus size, tightened
@@ -282,6 +272,21 @@ public:
     }
 
     size_t size() const noexcept { return n_; }
+    void shrink_to_fit() { data_.shrink_to_fit(); }
+
+    void resize_to(size_t new_n) {
+        if (new_n > (data_.max_size() - sizeof(uint64_t)) / std::max<size_t>(1, stride_))
+            throw std::length_error("Seed posting table is too large");
+        n_ = new_n;
+        data_.resize(new_n * stride_ + sizeof(uint64_t), 0u);
+    }
+
+    // Writes strictly `stride_` bytes at slot `i`, so parallel workers writing disjoint slots never touch adjacent bytes.
+    void write_at(size_t i, uint64_t v) noexcept {
+        const size_t offset = i * stride_;
+        const uint64_t packed = little_endian((v & low_) | ((v >> 32) << (32 - shift_)));
+        std::memcpy(data_.data() + offset, &packed, stride_);
+    }
 
     void push_back(uint64_t v) {
         const size_t offset = n_ * stride_;
@@ -350,7 +355,6 @@ public:
 
     struct RawRec {
         Key128 key;
-        uint64_t hash = 0;
         uint64_t val = 0; // (rid << 33) | (ori << 32) | pos
     };
 
@@ -827,7 +831,7 @@ public:
                 extract_minimizers(rle.bases, mins);
                 for (const auto& m : mins) {
                     int s = shard_of_hash(m.hash);
-                    local_bufs[s].push_back({m.key, m.hash, pack_val(rid, m.ori, m.pos)});
+                    local_bufs[s].push_back({m.key, pack_val(rid, m.ori, m.pos)});
                     if (local_bufs[s].size() >= kFlushBuf) flush_shard(s);
                 }
             }
@@ -847,13 +851,14 @@ public:
         // only the kept postings are written. Never copy the list just to trim it.
         store.release_page_cache();
         size_t longest = 0;
-        for (const auto& m : store.meta) longest = std::max(longest, (size_t)m.len);
-        postings.reserve((size_t)total_raw_seeds, store.size(), longest);
+        for (const auto& m : store.meta) longest = std::max(longest, (size_t)m.rle_len);
+        const size_t est_kept = (size_t)((double)total_raw_seeds * std::min(1.0, seen_again * 1.05) + 65536.0);
+        postings.reserve(std::min<size_t>((size_t)total_raw_seeds, est_kept), store.size(), longest);
         std::vector<RawRec> buf, sorted_buf;
-        std::vector<uint64_t> thinned;
         constexpr uint64_t kMinLowCopyOcc = 4ULL; // ignore occ=2..3 shared random error k-mers on ultra-deep replicons
         constexpr uint64_t kLowCopyFracDen = 16ULL; // <1/16 (6.25%) solid occ>=4 low-copy seeds (ignores ~3% 1-SNP error cluster while protecting >=800 bp unique flanks)
         std::vector<uint32_t> raw_post_cnt(store.size(), 0u), kept_post_cnt(store.size(), 0u), low_copy_post_cnt(store.size(), 0u);
+        const int nt = std::max(1, n_threads);
 
         for (int s = 0; s < N_SHARDS; ++s) {
             const uint64_t cnt = shard_counts[s];
@@ -873,85 +878,139 @@ public:
             std::fclose(fp);
             { std::error_code ec; std::filesystem::remove(shard_paths[s], ec); }
 
-            // Parallel 256-way radix partition by top 8 bits of sub_of_hash, then sort.
+            // Fully parallel deterministic 256-way radix partition by top 8 bits of sub_of_hash, then sort & merge.
             constexpr int kRadix = 256;
-            std::array<size_t, kRadix> bc{};
-            for (const auto& r : buf) bc[sub_of_hash(r.hash) >> (N_SUB_BITS - 8)]++;
-            std::array<size_t, kRadix + 1> bo{};
-            for (int b = 0; b < kRadix; ++b) bo[b + 1] = bo[b] + bc[b];
-            sorted_buf.resize(buf.size());
-            std::array<size_t, kRadix> bcur{};
-            for (int b = 0; b < kRadix; ++b) bcur[b] = bo[b];
-            for (const auto& r : buf) {
-                size_t b = (size_t)(sub_of_hash(r.hash) >> (N_SUB_BITS - 8));
-                sorted_buf[bcur[b]++] = r;
+            std::vector<std::array<size_t, kRadix>> tl_bc((size_t)nt);
+            for (auto& a : tl_bc) a.fill(0);
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                auto& lbc = tl_bc[(size_t)tid];
+                #pragma omp for schedule(static)
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    lbc[sub_of_hash(mix_key128(buf[i].key)) >> (N_SUB_BITS - 8)]++;
+                }
             }
-            buf.clear();
-
-            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+            std::array<size_t, kRadix + 1> bo{};
             for (int b = 0; b < kRadix; ++b) {
-                std::sort(sorted_buf.begin() + (ptrdiff_t)bo[b],
-                          sorted_buf.begin() + (ptrdiff_t)bo[b + 1],
+                size_t sum_b = 0;
+                for (int t = 0; t < nt; ++t) {
+                    const size_t c_tb = tl_bc[(size_t)t][(size_t)b];
+                    tl_bc[(size_t)t][(size_t)b] = sum_b;
+                    sum_b += c_tb;
+                }
+                bo[(size_t)b + 1] = bo[(size_t)b] + sum_b;
+            }
+            for (int t = 0; t < nt; ++t) {
+                for (int b = 0; b < kRadix; ++b) tl_bc[(size_t)t][(size_t)b] += bo[(size_t)b];
+            }
+            sorted_buf.resize(buf.size());
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                auto& lcur = tl_bc[(size_t)tid];
+                #pragma omp for schedule(static)
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    const size_t b = (size_t)(sub_of_hash(mix_key128(buf[i].key)) >> (N_SUB_BITS - 8));
+                    sorted_buf[lcur[b]++] = buf[i];
+                }
+            }
+            std::vector<RawRec>().swap(buf);
+
+            std::array<size_t, kRadix + 1> b_keys{}, b_posts{};
+            #pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+            for (int b = 0; b < kRadix; ++b) {
+                const size_t beg_b = bo[(size_t)b], end_b = bo[(size_t)b + 1];
+                std::sort(sorted_buf.begin() + (ptrdiff_t)beg_b,
+                          sorted_buf.begin() + (ptrdiff_t)end_b,
                           [](const RawRec& a, const RawRec& c) {
-                              uint32_t sa = sub_of_hash(a.hash);
-                              uint32_t sc = sub_of_hash(c.hash);
+                              const uint32_t sa = sub_of_hash(mix_key128(a.key));
+                              const uint32_t sc = sub_of_hash(mix_key128(c.key));
                               if (sa != sc) return sa < sc;
                               if (a.key != c.key) return a.key < c.key;
                               return a.val < c.val;
                           });
-            }
-
-            auto& sk = shard_keys[s];
-            sk.reserve(sorted_buf.size() / std::max<uint64_t>(2ULL, med_occ / 2ULL) + 256ULL);
-
-            for (size_t i = 0; i < sorted_buf.size(); ) {
-                size_t j = i + 1;
-                while (j < sorted_buf.size() && sorted_buf[j].key == sorted_buf[i].key) ++j;
-                const uint64_t occ = j - i;
-                if (occ >= 2ULL) {
-                    const uint64_t keep_lim = soft_keep;
-                    const uint64_t beg = (uint64_t)postings.size();
-                    if (occ <= keep_lim) {
-                        for (size_t k = i; k < j; ++k) postings.push_back(sorted_buf[k].val);
-                    } else {
-                        // The longest reads first (a strict total order).
-                        thinned.clear();
-                        for (size_t k = i; k < j; ++k) thinned.push_back(sorted_buf[k].val);
-                        const auto rest = thinned.begin() + (ptrdiff_t)keep_lim;
-                        std::nth_element(thinned.begin(), rest, thinned.end(), [&](uint64_t a, uint64_t b) {
-                            const uint32_t la = store.meta[unpack_rid(a)].len, lb = store.meta[unpack_rid(b)].len;
-                            return la != lb ? la > lb : a < b;
-                        });
-                        std::sort(thinned.begin(), rest);
-                        std::sort(rest, thinned.end());
-                        for (const uint64_t v : thinned) postings.push_back(v);
-                    }
-                    const uint32_t kept = (uint32_t)(postings.size() - beg);
-                    if (occ > keep_lim) {
-                        for (size_t k = i; k < j; ++k) ++raw_post_cnt[unpack_rid(sorted_buf[k].val)];
-                        for (size_t k = beg; k < beg + keep_lim; ++k) ++kept_post_cnt[unpack_rid(postings[k])];
-                    } else {
-                        for (size_t k = i; k < j; ++k) {
-                            uint32_t rid = unpack_rid(sorted_buf[k].val);
-                            ++raw_post_cnt[rid]; ++kept_post_cnt[rid];
-                            if (occ >= kMinLowCopyOcc) ++low_copy_post_cnt[rid];
-                        }
-                    }
-                    const uint32_t sb = sub_of_hash(sorted_buf[i].hash);
-                    shard_sub_off[s][sb + 1]++;
-                    sk.push_back({sorted_buf[i].key, beg, kept, (uint32_t)std::min<uint64_t>(occ, 0xFFFFFFFFULL)});
+                size_t nk = 0, np = 0;
+                for (size_t i = beg_b; i < end_b; ) {
+                    size_t j = i + 1;
+                    while (j < end_b && sorted_buf[j].key == sorted_buf[i].key) ++j;
+                    const size_t occ = j - i;
+                    if (occ >= 2u) { ++nk; np += occ; } // postings stores all `occ` entries sorted (top `soft_keep` first)
+                    i = j;
                 }
-                i = j;
+                b_keys[(size_t)b + 1] = nk;
+                b_posts[(size_t)b + 1] = np;
+            }
+            for (int b = 0; b < kRadix; ++b) {
+                b_keys[(size_t)b + 1] += b_keys[(size_t)b];
+                b_posts[(size_t)b + 1] += b_posts[(size_t)b];
+            }
+            const size_t post_base = postings.size();
+            postings.resize_to(post_base + b_posts[kRadix]);
+            auto& sk = shard_keys[s];
+            sk.resize(b_keys[kRadix]);
+
+            #pragma omp parallel num_threads(nt)
+            {
+                std::vector<uint64_t> thinned;
+                #pragma omp for schedule(dynamic, 1)
+                for (int b = 0; b < kRadix; ++b) {
+                    const size_t beg_b = bo[(size_t)b], end_b = bo[(size_t)b + 1];
+                    size_t k_out = b_keys[(size_t)b];
+                    size_t p_out = post_base + b_posts[(size_t)b];
+                    for (size_t i = beg_b; i < end_b; ) {
+                        size_t j = i + 1;
+                        while (j < end_b && sorted_buf[j].key == sorted_buf[i].key) ++j;
+                        const uint64_t occ = j - i;
+                        if (occ >= 2ULL) {
+                            const uint64_t keep_lim = soft_keep;
+                            const uint64_t beg = (uint64_t)p_out;
+                            if (occ <= keep_lim) {
+                                for (size_t k = i; k < j; ++k) {
+                                    const uint64_t v = sorted_buf[k].val;
+                                    postings.write_at(p_out++, v);
+                                    const uint32_t rid = unpack_rid(v);
+                                    __atomic_fetch_add(&raw_post_cnt[rid], 1u, __ATOMIC_RELAXED);
+                                    __atomic_fetch_add(&kept_post_cnt[rid], 1u, __ATOMIC_RELAXED);
+                                    if (occ >= kMinLowCopyOcc) __atomic_fetch_add(&low_copy_post_cnt[rid], 1u, __ATOMIC_RELAXED);
+                                }
+                            } else {
+                                thinned.clear();
+                                for (size_t k = i; k < j; ++k) {
+                                    const uint64_t v = sorted_buf[k].val;
+                                    thinned.push_back(v);
+                                    __atomic_fetch_add(&raw_post_cnt[unpack_rid(v)], 1u, __ATOMIC_RELAXED);
+                                }
+                                const auto rest = thinned.begin() + (ptrdiff_t)keep_lim;
+                                std::nth_element(thinned.begin(), rest, thinned.end(), [&](uint64_t a, uint64_t c) {
+                                    const uint32_t la = store.meta[unpack_rid(a)].len, lc = store.meta[unpack_rid(c)].len;
+                                    return la != lc ? la > lc : a < c;
+                                });
+                                std::sort(thinned.begin(), rest);
+                                std::sort(rest, thinned.end());
+                                for (size_t k = 0; k < thinned.size(); ++k) {
+                                    postings.write_at(p_out++, thinned[k]);
+                                    if (k < keep_lim) __atomic_fetch_add(&kept_post_cnt[unpack_rid(thinned[k])], 1u, __ATOMIC_RELAXED);
+                                }
+                            }
+                            const uint32_t sb = sub_of_hash(mix_key128(sorted_buf[i].key));
+                            shard_sub_off[s][sb + 1]++; // disjoint across `b` because `b = sb >> (N_SUB_BITS - 8)`!
+                            sk[k_out++] = {sorted_buf[i].key, beg, (uint32_t)occ, (uint32_t)std::min<uint64_t>(occ, 0xFFFFFFFFULL)};
+                        }
+                        i = j;
+                    }
+                }
             }
             for (size_t b = 0; b < N_SUB; ++b) {
                 shard_sub_off[s][b + 1] += shard_sub_off[s][b];
             }
-            sk.shrink_to_fit();
             total_kept_keys += sk.size();
             sorted_buf.clear();
         }
         std::vector<RawRec>().swap(buf);
         std::vector<RawRec>().swap(sorted_buf);
+        postings.shrink_to_fit();
+        carina::trim_heap();
         cleanup_shards();
         total_kept_postings = (uint64_t)postings.size();
         read_thinned.assign(store.size(), 0u);
@@ -1020,6 +1079,7 @@ public:
         tier0_max = 4u;
         soft_keep = 512ULL;
         ranks.freeze(cms, min_tier0, tier0_max, n_threads);
+        cms.clear(); // release 256-512 MiB CMS before sh_recs allocation
 
         std::array<std::vector<RawRec>, N_SHARDS> sh_recs;
         std::array<std::mutex, N_SHARDS> sh_mtx;
@@ -1034,7 +1094,7 @@ public:
                 extract_minimizers(bases_of(c_rle_bases[cid]).substr((size_t)beg, (size_t)(end - beg + W + K - 2)), mins);
                 for (const auto& m : mins) {
                     int s = shard_of_hash(m.hash);
-                    loc[s].push_back({m.key, m.hash, pack_val(cid, m.ori, (uint32_t)beg + m.pos)});
+                    loc[s].push_back({m.key, pack_val(cid, m.ori, (uint32_t)beg + m.pos)});
                 }
             }
             for (int s = 0; s < N_SHARDS; ++s) {
@@ -1047,8 +1107,8 @@ public:
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
         for (int s = 0; s < N_SHARDS; ++s) {
             std::sort(sh_recs[s].begin(), sh_recs[s].end(), [](const RawRec& a, const RawRec& c) {
-                uint32_t sa = sub_of_hash(a.hash);
-                uint32_t sc = sub_of_hash(c.hash);
+                uint32_t sa = sub_of_hash(mix_key128(a.key));
+                uint32_t sc = sub_of_hash(mix_key128(c.key));
                 if (sa != sc) return sa < sc;
                 if (a.key != c.key) return a.key < c.key;
                 return a.val < c.val;
@@ -1060,42 +1120,68 @@ public:
 
         size_t longest = 0;
         for (const auto& s : c_rle_bases) longest = std::max(longest, bases_of(s).size());
-        postings.reserve((size_t)total_raw_seeds, c_rle_bases.size(), longest);
+        std::array<size_t, N_SHARDS + 1> sh_k_cnt{}, sh_p_off{};
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
+        for (int s = 0; s < N_SHARDS; ++s) {
+            const auto& rv = sh_recs[s];
+            size_t nk = 0, np = 0;
+            for (size_t i = 0; i < rv.size(); ) {
+                size_t j = i + 1;
+                while (j < rv.size() && rv[j].key == rv[i].key) ++j;
+                ++nk;
+                np += (size_t)std::min<uint64_t>(j - i, soft_keep);
+                i = j;
+            }
+            sh_k_cnt[(size_t)s] = nk;
+            sh_p_off[(size_t)s + 1] = np;
+        }
+        for (int s = 0; s < N_SHARDS; ++s) {
+            total_kept_keys += sh_k_cnt[(size_t)s];
+            sh_p_off[(size_t)s + 1] += sh_p_off[(size_t)s];
+        }
+        postings.reserve(sh_p_off[N_SHARDS], c_rle_bases.size(), longest);
+        postings.resize_to(sh_p_off[N_SHARDS]);
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
         for (int s = 0; s < N_SHARDS; ++s) {
             shard_sub_off[s].assign(N_SUB + 1, 0u);
             const auto& rv = sh_recs[s];
             auto& sk = shard_keys[s];
+            sk.reserve(sh_k_cnt[(size_t)s]);
+            size_t p_out = sh_p_off[(size_t)s];
             for (size_t i = 0; i < rv.size(); ) {
                 size_t j = i + 1;
                 while (j < rv.size() && rv[j].key == rv[i].key) ++j;
                 const uint64_t occ = j - i;
                 const uint64_t keep_lim = soft_keep;
-                const uint64_t beg = (uint64_t)postings.size();
+                const uint64_t beg = (uint64_t)p_out;
                 if (occ <= keep_lim) {
-                    for (size_t k = i; k < j; ++k) postings.push_back(rv[k].val);
+                    for (size_t k = i; k < j; ++k) postings.write_at(p_out++, rv[k].val);
                 } else {
-                    // Deterministic evenly-strided subset across canonically sorted postings.
                     for (uint64_t t = 0; t < keep_lim; ++t) {
                         size_t idx_k = i + (size_t)((t * occ) / keep_lim);
-                        postings.push_back(rv[idx_k].val);
+                        postings.write_at(p_out++, rv[idx_k].val);
                     }
                 }
-                const uint32_t kept = (uint32_t)(postings.size() - beg);
-                const uint32_t sb = sub_of_hash(rv[i].hash);
+                const uint32_t kept = (uint32_t)((uint64_t)p_out - beg);
+                const uint32_t sb = sub_of_hash(mix_key128(rv[i].key));
                 shard_sub_off[s][sb + 1]++;
                 sk.push_back({rv[i].key, beg, kept, (uint32_t)std::min<uint64_t>(occ, 0xFFFFFFFFULL)});
                 i = j;
             }
-            for (size_t b = 0; b < N_SUB; ++b) {
-                shard_sub_off[s][b + 1] += shard_sub_off[s][b];
-            }
-            sk.shrink_to_fit();
-            total_kept_keys += sk.size();
-            sh_recs[s].clear();
-            sh_recs[s].shrink_to_fit();
+            for (size_t b = 0; b < N_SUB; ++b) shard_sub_off[s][b + 1] += shard_sub_off[s][b];
+            std::vector<RawRec>().swap(sh_recs[s]);
         }
         total_kept_postings = (uint64_t)postings.size();
         return true;
+    }
+
+    inline void prefetch_span(uint64_t h) const noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+        const int s = shard_of_hash(h);
+        if (!shard_sub_off[s].empty()) __builtin_prefetch(&shard_sub_off[s][sub_of_hash(h)], 0, 1);
+#else
+        (void)h;
+#endif
     }
 
     inline const KeyEntry* find_span(const Key128& key, uint64_t h) const noexcept {

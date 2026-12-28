@@ -18,7 +18,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_asm = sub.add_parser("assemble", help="Run zero-tuning de novo or trio/duo genome assembly.")
-    p_asm.add_argument("-1", "--reads", required=True, help="Input FASTQ/FASTA/uBAM (.gz supported; comma-separated multi-file lists use the HiFi external-memory engine — concatenate multi-file ONT runs for in-memory mode).")
+    p_asm.add_argument("-1", "--reads", required=True, help="Input FASTQ/FASTA/uBAM (.gz supported; comma-separated multi-file lists accepted for HiFi, ONT, or mixed hybrids).")
     p_asm.add_argument("-2", "--reads2", default=None, help="Optional paired-end R2 FASTQ/FASTA.")
     p_asm.add_argument("--maternal", default=None, help="Optional maternal reads (FASTQ/FASTA/uBAM) for full-trio or experimental single-parent duo phasing.")
     p_asm.add_argument("--paternal", default=None, help="Optional paternal reads (FASTQ/FASTA/uBAM) for full-trio or experimental single-parent duo phasing.")

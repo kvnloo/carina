@@ -247,47 +247,43 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
     if (word_budget == 0) {
         uint64_t tot_bp = 0;
         for (const auto& rm : raw.meta) tot_bp += rm.len;
-        const size_t min_b = size_t{8} << 30;
-        const size_t max_b = size_t{32} << 30;
-        const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 3ULL, (uint64_t)min_b, (uint64_t)max_b);
+        const size_t min_b = size_t{4} << 30;
+        const size_t max_b = size_t{12} << 30;
+        const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 4ULL, (uint64_t)min_b, (uint64_t)max_b);
         word_budget = target_b / Index::bytes_per_entry;
     }
     const carina_ext::ReadWindows pages(raw, 128);
     std::vector<int64_t> loss(raw.size());
     std::vector<DeltaPage> data(pages.size());
-    const auto compare = [&](size_t begin, size_t end, bool pack) {
-        #pragma omp parallel num_threads(threads)
-        {
-            std::string a, b;
-            #pragma omp for schedule(dynamic)
-            for (size_t p = begin; p < end; ++p) {
-                auto& d = data[p];
-                if (pack) d.packed.reserve(d.bytes);
-                for (uint32_t i : pages[p]) {
-                    if (raw.same_seq_packed(i, corrected, i)) {
-                        if (pack) d.ends.push_back({i, d.packed.size()});
-                        continue;
-                    }
-                    raw.decode_seq(i, a);
-                    corrected.decode_seq(i, b);
-                    changes(a, b, [&](std::string_view seq, int sign) {
-                        DeltaPage::split(seq, sign, [&](std::string_view s, size_t n, int dir) {
-                            if (pack) d.append(s, n, dir);
-                            else {
-                                d.bytes += 1 + (s.size() + 3)/4;
-                                d.events += n;
-                                words(s, [&](uint64_t h) { ++d.first[Index::shard(h)]; });
-                            }
-                        });
-                    });
-                    if (pack) d.ends.push_back({i, d.packed.size()});
+    #pragma omp parallel num_threads(threads)
+    {
+        std::string a, b;
+        #pragma omp for schedule(dynamic)
+        for (size_t p = 0; p < pages.size(); ++p) {
+            auto& d = data[p];
+            for (uint32_t i : pages[p]) {
+                if (raw.same_seq_packed(i, corrected, i)) {
+                    d.ends.push_back({i, d.packed.size()});
+                    continue;
                 }
+                raw.decode_seq(i, a);
+                corrected.decode_seq(i, b);
+                changes(a, b, [&](std::string_view seq, int sign) {
+                    DeltaPage::split(seq, sign, [&](std::string_view s, size_t n, int dir) {
+                        d.append(s, n, dir);
+                        d.bytes += 1 + (s.size() + 3)/4;
+                        d.events += n;
+                        words(s, [&](uint64_t h) { ++d.first[Index::shard(h)]; });
+                    });
+                });
+                d.ends.push_back({i, d.packed.size()});
             }
+            d.packed.shrink_to_fit();
+            d.ends.shrink_to_fit();
         }
-        raw.release_page_cache();
-        corrected.release_page_cache();
-    };
-    compare(0, pages.size(), false);
+    }
+    raw.release_page_cache();
+    corrected.release_page_cache();
     for (size_t begin = 0, end = 0; begin < pages.size(); begin = end) {
         size_t used = 0;
         std::array<size_t, Index::shards> needed{};
@@ -303,7 +299,6 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             }
         } while (++end < pages.size());
         if (!used) continue;
-        compare(begin, end, true);
         Index index;
         for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.resize(needed[s]);
         #pragma omp parallel for num_threads(threads) schedule(dynamic)
@@ -330,6 +325,7 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             data[p] = {};
         }
     }
+    carina::trim_heap();
     return loss;
 }
 } // namespace read_choice

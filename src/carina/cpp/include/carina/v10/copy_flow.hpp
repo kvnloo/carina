@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "carina/v10/types.hpp"
+
 namespace carina::v10 {
 
 // =============================================================================
@@ -553,6 +555,12 @@ struct CopyFlowSolution {
     std::vector<uint8_t> chimera; // unitigs that are chimeras unless they are walked (see CopyFlowModel::find_chimeras)
     double cost = 0.0;           // negative log-likelihood (nats)
     int n_rounds = 0;
+    // A piece that shows haplotypes of its own at another depth is counted at that one (see CopyFlowModel::solve_apart): the depth
+    // and the locus of every unitig, where it is not that of the rest (0). Empty: there is no such piece.
+    std::vector<LocusScale> apart;
+    LocusScale scale_of(size_t u) const { return apart.empty() || !(apart[u].depth > 0.0) ? LocusScale{depth, locus} : apart[u]; }
+    double depth_of(size_t u) const { return scale_of(u).depth; }
+    double locus_of(size_t u) const { return scale_of(u).locus; }
 };
 
 // The cheapest set of walks for given costs.
@@ -929,8 +937,8 @@ public:
         return solver_.solve(c, n_threads_);
     }
     // One join of two exits by an overlap, without parental evidence.
-    double join_cost(const CopyFlowSolution& sol, size_t p, size_t q, double overlap) const { return sol.depth * detour(sol, p, q, overlap); }
-    double edge_cost(const CopyFlowSolution& sol, size_t e) const { return sol.depth * detour(sol, e) + in_.edges[e].conflict; }
+    double join_cost(const CopyFlowSolution& sol, size_t p, size_t q, double overlap) const { return sol.depth_of(p >> 1) * detour(sol, p, q, overlap); }
+    double edge_cost(const CopyFlowSolution& sol, size_t e) const { return sol.depth_of((size_t)in_.edges[e].a >> 1) * detour(sol, e) + in_.edges[e].conflict; }
     // One walk end at an exit: its price (nats), how likely the molecule ends there, and the walk length it adds.
     struct End { double cost = 0.0, stops = 0.0, length = 0.0; };
     // The molecule ends here, or no read happened to continue it; no overlap shortens the walk. Or the walk goes on to a
@@ -939,7 +947,7 @@ public:
     //     integral of d (1 - f(t)) exp(-d (1 - t) - d F(t)) dt,   F(t) = integral of f up to t,
     // where each t saves the walk length t / 2 at this end, though no more than the end is charged for.
     End end_at(const CopyFlowSolution& sol, size_t side) const {
-        const double share = sol.share[side >> 1], local = sol.depth * share, half = half_[side];
+        const double share = sol.share[side >> 1], local = sol.depth_of(side >> 1) * share, half = half_[side];
         const double stops = std::log(sol.stop / (1.0 - sol.stop)) - local * half, chance = -local * (1.0 + half), seen = std::min(0.0, either(stops, chance)); // an end is never worth anything
         const End plain{-seen, std::exp(stops - seen), half * share};
         double unseen = 0.0, slope = 0.0, missed = 0.0; // the integral, its derivative by d, integral of 1 - f
@@ -966,7 +974,7 @@ public:
     // Evidence (nats) that two exits joined by overlap `e` belong together. Otherwise both walks end or go on unseen, and
     // the sequence they share lies at another locus as well.
     double joined_for_sure(const CopyFlowSolution& sol, size_t e) const {
-        return end_cost(sol, (size_t)in_.edges[e].a) + end_cost(sol, (size_t)(in_.edges[e].b ^ 1)) - edge_cost(sol, e) - log_other_loci(places_of(e), sol.locus);
+        return end_cost(sol, (size_t)in_.edges[e].a) + end_cost(sol, (size_t)(in_.edges[e].b ^ 1)) - edge_cost(sol, e) - log_other_loci(places_of(e), sol.locus_of((size_t)in_.edges[e].a >> 1));
     }
     // Overlaps used only because reads were taken for chimeras: the best walks through such a unitig use them less often and
     // are not even `bar` nats less likely.
@@ -1002,7 +1010,7 @@ public:
                 for (const auto& [e, f] : through.edges) {
                     const int32_t more = f - best.flow[(size_t)e];
                     if (more == 0) continue;
-                    evidence += (double)more * cost.edge[(size_t)e] - (more < 0 ? log_other_loci(places_of((size_t)e), sol.locus) : 0.0);
+                    evidence += (double)more * cost.edge[(size_t)e] - (more < 0 ? log_other_loci(places_of((size_t)e), sol.locus_of((size_t)in_.edges[(size_t)e].a >> 1)) : 0.0);
                     for (const int32_t v : {in_.edges[(size_t)e].a, in_.edges[(size_t)e].b ^ 1}) changed[(size_t)(v >> 1)][(size_t)(v & 1)] += more;
                 }
                 for (const auto& [w, more] : changed) {
@@ -1030,7 +1038,7 @@ public:
         }
         const Reads s = share_reads(sol.walks.copies);
         std::vector<std::array<double, 2>> out;
-        for (size_t u = 0; u < length.size(); ++u) out.push_back({s.got[u], sol.depth * length[u]});
+        for (size_t u = 0; u < length.size(); ++u) out.push_back({s.got[u], sol.depth_of(u) * length[u]});
         return out;
     }
     double places_of(size_t e) const { return in_.places.empty() ? 0.0 : in_.places[e]; }
@@ -1136,7 +1144,7 @@ private:
         const double places = std::max(1.0, 2.0 * sol.length * in_.read_length), coincidences = n - (sol.chimera[u] == kInStep ? 0.0 : 1.0);
         const double chimeras = n * event + coincidences * std::log(places);
         if (sol.chimera[u] == kInStep) return {chimeras, n}; // this is what reads that span a repeat look like
-        const double minor = -std::log(sol.minor / (1.0 - sol.minor)) + range_of_share(0.0, sol.depth * advance_[u], n);
+        const double minor = -std::log(sol.minor / (1.0 - sol.minor)) + range_of_share(0.0, sol.depth_of(u) * advance_[u], n);
         const double less = std::min(chimeras, minor), all = std::exp(less - chimeras) + std::exp(less - minor), p = std::exp(less - minor) / all;
         return {less - std::log(all), (1.0 - p) * n, p};
     }
@@ -1251,7 +1259,7 @@ private:
                             const size_t z = next[k].exit;
                             if (!next[k].used || passed[z]++ >= x[z >> 1]) continue;
                             goes_on = true;
-                            const double there = here / (1.0 + other_loci(places_of(next[k].edge), sol.locus));
+                            const double there = here / (1.0 + other_loci(places_of(next[k].edge), sol.locus_of(z >> 1)));
                             queue.push({n + there * contradict[z >> 1], d - next[k].overlap + in_.units[z >> 1].length, z, there});
                         }
                         if (!goes_on) least = n;
@@ -1271,7 +1279,7 @@ private:
         for (size_t u = 0; u < U; ++u) if (found[u]) { sol.chimera[u] = found[u]; any = true; }
         return any;
     }
-    double mean_reads(const CopyFlowSolution& sol, size_t u) const { return sol.depth * sol.share[u] * advance_[u]; }
+    double mean_reads(const CopyFlowSolution& sol, size_t u) const { return sol.depth_of(u) * sol.share[u] * advance_[u]; }
     // Reads over a unitig, whatever they show. Where reads are very deep not all have been counted; but those that it explains are there.
     double total(size_t u, double reads) const { return std::max(in_.units[u].total, reads / advance_[u]); }
 
@@ -1284,8 +1292,8 @@ private:
     // overlaps no other one is no place in a genome but a molecule of its own (`minor`), such as foreign DNA in the sample.
     // Returned is the cost of the first of its walks: with the further ones it makes that of all there are now.
     double once(CopyFlowSolution& sol, size_t u, double reads) const {
-        const double mean = sol.depth * advance_[u], walks = (double)std::max(1, sol.walks.copies[u]);
-        const double least = std::min(1.0, total(u, reads) / sol.locus);
+        const double mean = sol.depth_of(u) * advance_[u], walks = (double)std::max(1, sol.walks.copies[u]);
+        const double least = std::min(1.0, total(u, reads) / sol.locus_of(u));
         double& share = sol.share[u];
         share = std::max(least, std::min(1.0, reads / (walks * mean)));
         const double plain = -std::log(1.0 - sol.low);
@@ -1322,7 +1330,7 @@ private:
     double not_due(const CopyFlowSolution& sol, const Reads& s, const std::vector<int32_t>& open) const {
         const std::vector<double> more = added_length(sol, open);
         double nats = 0.0;
-        for (size_t u = 0; u < in_.units.size(); ++u) if (sol.walks.copies[u] > 0) nats += not_due(s.got[u], (double)sol.walks.copies[u] * mean_reads(sol, u), sol.depth * more[u]);
+        for (size_t u = 0; u < in_.units.size(); ++u) if (sol.walks.copies[u] > 0) nats += not_due(s.got[u], (double)sol.walks.copies[u] * mean_reads(sol, u), sol.depth_of(u) * more[u]);
         return nats;
     }
     // The reads that a unitig shares with others are theirs if it is left out. What that costs (nats): where these have more
@@ -1333,7 +1341,7 @@ private:
         std::vector<double> each(x.size(), 0.0), cost(x.size(), 0.0); // per read
         for (size_t u = 0; u < x.size(); ++u) {
             if (x[u] == 0 || !(sol.depth > 0.0)) continue;
-            each[u] = std::log(std::max(1.0, s.got[u]) / std::max(1.0, (double)x[u] * mean_reads(sol, u) + sol.depth * more[u]));
+            each[u] = std::log(std::max(1.0, s.got[u]) / std::max(1.0, (double)x[u] * mean_reads(sol, u) + sol.depth_of(u) * more[u]));
         }
         for (const auto& c : in_.classes) {
             const uint32_t second = first_of_second(c);
@@ -1520,7 +1528,7 @@ private:
                 const auto& d = m_.in_.edges[e];
                 more += 0.5 * (double)sol_.walks.flow[e] * (sol_.share[(size_t)(d.a >> 1)] + sol_.share[(size_t)(d.b >> 1)]) * (m_.half_[v] - 0.5 * d.overlap);
             }
-            return -m_.not_due(reads_.got[u], (double)x * m_.mean_reads(sol_, u), sol_.depth * more);
+            return -m_.not_due(reads_.got[u], (double)x * m_.mean_reads(sol_, u), sol_.depth_of(u) * more);
         }
 
         double at_prices(const Change& c, const WalkCosts& cost) const {
@@ -1646,7 +1654,8 @@ private:
         for (size_t v = 0; v < c.end.size(); ++v) { ends.push_back(end_at(sol, v).length); added[v] += (double)open[v] * ends[v]; }
         auto off = [&](size_t v, double length) {
             const double mean = (double)std::max(1, sol.walks.copies[v >> 1]) * mean_reads(sol, v >> 1), n = s.got[v >> 1];
-            return not_due(n, mean, sol.depth * (added[v ^ 1] + length)) - not_due(n, mean, sol.depth * added[v ^ 1]);
+            const double depth = sol.depth_of(v >> 1);
+            return not_due(n, mean, depth * (added[v ^ 1] + length)) - not_due(n, mean, depth * added[v ^ 1]);
         };
         for (size_t e = 0; e < c.edge.size(); ++e) for (const size_t v : exits(e)) c.edge[e] = std::max(0.0, c.edge[e] - off(v, longer(e, v)));
         for (size_t v = 0; v < c.end.size(); ++v) c.end[v] = std::max(0.0, c.end[v] - off(v, ends[v]));
@@ -1675,20 +1684,13 @@ private:
         fit(s, best, kAllButDepth);
         return true;
     }
-    // An organelle or a plasmid has a depth of its own. At that of the genome it would be walked many times, and a tenth more coverage would
-    // be a walk more. So for a piece whose typical stretch is walked several times a depth is looked for that explains it better, with all
-    // that lies over it. Then each of its walks stands for as many as the genome's depth goes into its own.
-    void solve_apart(CopyFlowSolution& sol) const {
+    // Some of the unitigs as a problem of their own, with all reads that these explain.
+    struct Part { CopyFlowInput in; std::vector<size_t> units, edges; CopyFlowSolution found; };
+    // `part_of`: by the unitig that stands for a piece (see `pieces`), which part its walks are in, or -1.
+    std::vector<Part> take_out(const CopyFlowSolution& sol, const std::vector<size_t>& piece, const std::vector<int32_t>& part_of, size_t n_parts) const {
         const size_t U = in_.units.size();
-        auto& x = sol.walks.copies;
-        const std::vector<size_t> piece = pieces(sol.walks);
-        std::vector<std::vector<std::pair<double, double>>> walked(U);
-        for (size_t u = 0; u < U; ++u) if (x[u] > 0) walked[piece[u]].push_back({(double)x[u], sequence(sol, u)});
-        struct Part { CopyFlowInput in; std::vector<size_t> units, edges; CopyFlowSolution found; };
-        std::vector<int32_t> part_of(U, -1), owner(U, -1), id(U, -1); // the last two: of every unitig, the part that it is in and which one there
-        size_t n_parts = 0;
-        for (size_t p = 0; p < U; ++p) if (weighted_median(std::move(walked[p])) > 1.0) part_of[p] = (int32_t)n_parts++;
-        if (n_parts == 0) return;
+        const auto& x = sol.walks.copies;
+        std::vector<int32_t> owner(U, -1), id(U, -1); // of every unitig, the part that it is in and which one there
         // A unitig that is not walked lies over the part that explains most of its reads, or that it overlaps most.
         for (size_t u = 0; u < U; ++u) if (x[u] > 0) owner[u] = part_of[piece[u]];
         auto most = [](std::vector<std::pair<int32_t, double>>& votes) { // the part with most of them, or none
@@ -1749,31 +1751,125 @@ private:
             in.n_reads += c.n_reads;
         }
         for (const auto& l : in_.listed) if (const size_t u = (size_t)(l.exit >> 1); owner[u] >= 0) { auto d = l; d.exit = 2 * id[u] + (l.exit & 1); parts[(size_t)owner[u]].in.listed.push_back(d); }
-        #pragma omp parallel for num_threads(n_threads_) schedule(dynamic, 1)
+        const auto place = std::make_shared<const std::array<std::vector<int32_t>, 2>>(std::array{std::move(owner), std::move(id)});
         for (size_t k = 0; k < parts.size(); ++k) {
-            Part& p = parts[k];
-            p.in.read_length = in_.read_length;
-            p.in.same = [&](size_t v, size_t w, double length) { return in_.same(2 * p.units[v >> 1] + (v & 1), 2 * p.units[w >> 1] + (w & 1), length); };
-            p.in.contradicted_by = [&](size_t u) {
+            const auto units = std::make_shared<const std::vector<size_t>>(parts[k].units);
+            CopyFlowInput& in = parts[k].in;
+            in.read_length = in_.read_length;
+            in.same = [this, units](size_t v, size_t w, double length) { return in_.same(2 * (*units)[v >> 1] + (v & 1), 2 * (*units)[w >> 1] + (w & 1), length); };
+            in.contradicted_by = [this, units, place, k](size_t u) {
                 std::vector<std::pair<size_t, double>> rivals;
-                for (const auto& [v, reads] : in_.contradicted_by(p.units[u])) if (owner[v] == (int32_t)k) rivals.push_back({(size_t)id[v], reads});
+                for (const auto& [v, reads] : in_.contradicted_by((*units)[u])) if ((*place)[0][v] == (int32_t)k) rivals.push_back({(size_t)(*place)[1][v], reads});
                 return rivals;
             };
-            const CopyFlowModel model(p.in, 1);
-            CopyFlowSolution known = model.nothing_walked();
-            known.depth = sol.depth;
-            for (size_t i = 0; i < p.units.size(); ++i) { known.walks.copies[i] = x[p.units[i]]; known.share[i] = sol.share[p.units[i]]; known.chimera[i] = sol.chimera[p.units[i]]; }
-            for (size_t i = 0; i < p.edges.size(); ++i) known.walks.flow[i] = sol.walks.flow[p.edges[i]];
-            model.fit(model.share_reads(known.walks.copies), known, kAllButDepth);
-            p.found = model.at_one_depth(std::move(known));
         }
-        for (const Part& p : parts) {
-            if (!(p.found.depth > 0.0)) continue;
-            const int32_t times = std::max(1, (int32_t)std::lround(p.found.depth / sol.depth));
-            for (size_t k = 0; k < p.units.size(); ++k) { x[p.units[k]] = times * p.found.walks.copies[k]; sol.chimera[p.units[k]] = p.found.chimera[k]; }
-            for (size_t k = 0; k < p.edges.size(); ++k) sol.walks.flow[p.edges[k]] = times * p.found.walks.flow[k];
+        return parts;
+    }
+    // The walks of a part as they are in a solution of the whole.
+    CopyFlowSolution walks_in(const Part& p, const CopyFlowModel& model, const CopyFlowSolution& sol) const {
+        CopyFlowSolution known = model.nothing_walked();
+        known.depth = sol.depth;
+        for (size_t i = 0; i < p.units.size(); ++i) { known.walks.copies[i] = sol.walks.copies[p.units[i]]; known.share[i] = sol.share[p.units[i]]; known.chimera[i] = sol.chimera[p.units[i]]; }
+        for (size_t i = 0; i < p.edges.size(); ++i) known.walks.flow[i] = sol.walks.flow[p.edges[i]];
+        return known;
+    }
+    static void put_back(const Part& p, int32_t times, CopyFlowSolution& sol) {
+        for (size_t k = 0; k < p.units.size(); ++k) { sol.walks.copies[p.units[k]] = times * p.found.walks.copies[k]; sol.chimera[p.units[k]] = p.found.chimera[k]; }
+        for (size_t k = 0; k < p.edges.size(); ++k) sol.walks.flow[p.edges[k]] = times * p.found.walks.flow[k];
+    }
+    // Are so many reads per read length, over `length` of these, not `other` ones? Two Poisson rates, as certain as an ordinary join is right.
+    static bool unlike(double depth, double other, double length, double stop) {
+        return depth > 0.0 && length * (depth * std::log(depth / other) - depth + other) > -std::log(stop);
+    }
+    // Does a part have two haplotypes or more at each locus, by itself? Of the reads over a stretch as long as a read, `locus` are
+    // there and one walk has `depth`: evidence (nats) that they are those of two walks and not of one. It has to be as certain as an
+    // ordinary join.
+    bool shows_haplotypes(const CopyFlowSolution& s) const {
+        double length = 0.0;
+        for (size_t u = 0; u < in_.units.size(); ++u) if (s.walks.copies[u] > 0) length += advance_[u];
+        return s.depth > 0.0 && length * (s.locus * std::log(2.0) - s.depth) > -std::log(s.stop);
+    }
+    // An organelle or a plasmid has a depth of its own. At that of the genome it would be walked many times, and a tenth more coverage would
+    // be a walk more. So for a piece whose typical stretch is walked several times a depth is looked for that explains it better, with all
+    // that lies over it. Then each of its walks stands for as many as the genome's depth goes into its own.
+    // A chromosome that is there more often than others, or the genome of another organism, may have haplotypes of its own at each of its
+    // loci. Then what is there once and what is there twice can be told in the piece itself, whatever the depth of the rest: its walks
+    // are counted at its own depth. A piece may differ by less than a walk, or be the less deep one: if the reads over its loci are not those
+    // of the usual one it is looked at by itself, too. But a plasmid may look like a part of the chromosome, or a haplotype may be read in
+    // part only: then the loci have more reads or fewer, and one walk has as many as elsewhere. Nothing of that is another depth.
+    void solve_apart(CopyFlowSolution& sol) const {
+        const size_t U = in_.units.size();
+        auto& x = sol.walks.copies;
+        std::vector<LocusScale> apart(U);
+        bool any = false;
+        for (const bool by_locus : {false, true}) {
+            const std::vector<size_t> piece = pieces(sol.walks);
+            const Reads reads = by_locus ? share_reads(x) : Reads{};
+            std::vector<std::vector<std::pair<double, double>>> typical(U);
+            for (size_t u = 0; u < U; ++u) if (x[u] > 0 && !(apart[u].depth > 0.0)) typical[piece[u]].push_back({by_locus ? total(u, reads.got[u]) : (double)x[u], sequence(sol, u)});
+            std::vector<int32_t> part_of(U, -1);
+            size_t n_parts = 0;
+            for (size_t p = 0; p < U; ++p) {
+                if (typical[p].empty()) continue;
+                double length = 0.0; // each locus once
+                for (const auto& t : typical[p]) length += t.second;
+                const double value = weighted_median(std::move(typical[p]));
+                if (by_locus ? unlike(value, sol.locus, length, sol.stop) : value > 1.0) part_of[p] = (int32_t)n_parts++;
+            }
+            if (n_parts == 0) continue;
+            std::vector<Part> parts = take_out(sol, piece, part_of, n_parts);
+            std::vector<uint8_t> own(n_parts, 0u);
+            #pragma omp parallel for num_threads(n_threads_) schedule(dynamic, 1)
+            for (size_t k = 0; k < parts.size(); ++k) {
+                Part& p = parts[k];
+                const CopyFlowModel model(p.in, 1);
+                if (by_locus) p.found = model.at_one_depth(model.nothing_walked());
+                else {
+                    CopyFlowSolution known = walks_in(p, model, sol);
+                    model.fit(model.share_reads(known.walks.copies), known, kAllButDepth);
+                    p.found = model.at_one_depth(std::move(known));
+                }
+                own[k] = model.shows_haplotypes(p.found) && unlike(p.found.depth, sol.depth, p.found.length, sol.stop);
+            }
+            for (size_t k = 0; k < parts.size(); ++k) {
+                const Part& p = parts[k];
+                if (!(p.found.depth > 0.0)) continue;
+                const int32_t times = std::max(1, (int32_t)std::lround(p.found.depth / sol.depth));
+                if (own[k]) {
+                    any = true;
+                    for (const size_t u : p.units) apart[u] = {p.found.depth, p.found.locus};
+                    put_back(p, 1, sol);
+                } else if (!by_locus) put_back(p, times, sol);
+            }
+        }
+        if (any) {
+            sol.apart = std::move(apart);
+            settle_rest(sol);
         }
         fit(share_reads(x), sol, kKept);
+    }
+    // The depth of all was that of a mixture if a part has one of its own. What is left goes on from its walks to those at its own depth.
+    void settle_rest(CopyFlowSolution& sol) const {
+        const size_t U = in_.units.size();
+        const std::vector<size_t> piece = pieces(sol.walks);
+        std::vector<int32_t> part_of(U, -1);
+        size_t left = 0, longest = 0;
+        for (size_t u = 0; u < U; ++u) {
+            if (sol.walks.copies[u] == 0) continue;
+            if (!(sol.apart[u].depth > 0.0)) { part_of[piece[u]] = 0; ++left; }
+            else if (!(sol.apart[longest].depth > 0.0) || advance_[u] > advance_[longest]) longest = u;
+        }
+        if (left == 0) { std::tie(sol.depth, sol.locus) = std::make_pair(sol.apart[longest].depth, sol.apart[longest].locus); return; }
+        Part rest = std::move(take_out(sol, piece, part_of, 1).front());
+        const CopyFlowModel model(rest.in, n_threads_);
+        CopyFlowSolution known = walks_in(rest, model, sol);
+        model.fit(model.share_reads(known.walks.copies), known, kAll);
+        WalkSolver::Memory memory;
+        rest.found = model.stand_still(std::move(known), memory, 0.0, true);
+        if (!(rest.found.depth > 0.0)) return;
+        put_back(rest, 1, sol);
+        std::tie(sol.depth, sol.locus, sol.eps, sol.alike) = std::make_tuple(rest.found.depth, rest.found.locus, rest.found.eps, rest.found.alike);
+        std::tie(sol.minor, sol.low, sol.stop, sol.length) = std::make_tuple(rest.found.minor, rest.found.low, rest.found.stop, rest.found.length);
     }
     // The likeliest walks from a depth and a first guess of the reads of every unitig. The depth is found anew only where the walks
     // stand still at the one before: as long as many of them are not real it would come out too low, and the lower it is the less

@@ -8,9 +8,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -141,14 +143,111 @@ struct Terminals {
 
 using StrandCounts = std::map<Pair, std::array<int64_t, 2>>;
 
+// A word that two one-copy contigs share, and where it begins on either: `v_at` is counted from the other end of v if the two
+// spell it on opposite strands, so that both places grow together along sequence the contigs have in common.
+struct SharedWord {
+    size_t u, v; // u < v
+    bool opposite;
+    int64_t u_at, v_at;
+};
+using Shares = std::map<Pair, std::array<double, 2>>;
+
+// Two contigs share words because they are alleles, or because one haplotype has a sequence twice (a segmental duplication, a repeat).
+// Only the first says that they are of opposite haplotypes. Two things tell them apart, for each of the words of a pair.
+//   * A place has one allele on the other haplotype. Of several contigs that share words with the same stretch of a contig the one that
+//     shares most with it in all is the allele there, wherever it runs beside it, with words of its own at every place or not.
+//   * Alleles go on side by side as far as both contigs do. A duplication ends inside of both. So a word counts for the part of
+//     what the two would have in common at one locus over which they do run side by side: from 1 for alleles to nearly none.
+// What two contigs run beside each other is the best series of shared words, where each counts for the bases it stands for (`stride`,
+// if only a sample of them is given) and each base by which the two differ in length between two words against it.
+// `words` are sorted by pair and strand, and then by place. Returned is the part of the words of a pair and strand that speaks for alleles.
+inline Shares allelic_shares(const std::vector<int64_t>& length, const StrandCounts& counts, const std::vector<SharedWord>& words, int64_t word, int64_t stride) {
+    struct Group { int64_t count; Pair pair; bool opposite; size_t beg, end; };
+    std::vector<Group> groups;
+    for (size_t i = 0, j = 0; i < words.size(); i = j) {
+        const auto& a = words[i];
+        while (j < words.size() && words[j].u == a.u && words[j].v == a.v && words[j].opposite == a.opposite) ++j;
+        const auto known = counts.find({a.u, a.v});
+        groups.push_back({known == counts.end() ? 0 : known->second[a.opposite], {a.u, a.v}, a.opposite, i, j});
+    }
+    std::sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) {
+        return a.count != b.count ? a.count > b.count : std::tie(a.pair, a.opposite) < std::tie(b.pair, b.opposite);
+    });
+    std::vector<std::map<int64_t, int64_t>> taken(length.size()); // of every contig, where its allele is known: stretches apart from each other
+    const auto is_taken = [&](size_t contig, int64_t at) {
+        const auto after = taken[contig].upper_bound(at);
+        return after != taken[contig].begin() && at < std::prev(after)->second;
+    };
+    const auto take = [&](size_t contig, int64_t beg, int64_t end) {
+        auto& all = taken[contig];
+        auto at = all.upper_bound(beg);
+        if (at != all.begin() && std::prev(at)->second >= beg) --at;
+        while (at != all.end() && at->first <= end) {
+            beg = std::min(beg, at->first);
+            end = std::max(end, at->second);
+            at = all.erase(at);
+        }
+        all[beg] = end;
+    };
+    Shares shares;
+    struct Best { int64_t value = std::numeric_limits<int64_t>::min(); size_t from = 0; };
+    for (const Group& g : groups) {
+        const auto [u, v] = g.pair;
+        const auto on_v = [&, v = v](int64_t at) { return g.opposite ? length[v] - word - at : at; };
+        std::vector<const SharedWord*> free;
+        for (size_t i = g.beg; i < g.end; ++i) if (!is_taken(u, words[i].u_at) && !is_taken(v, on_v(words[i].v_at))) free.push_back(&words[i]);
+        double& share = shares[g.pair][g.opposite];
+        if (free.empty()) continue;
+        // The best series that ends at each word. Its last step is from a word at a shift of the two contigs that is no greater, or no less:
+        // the best of either are kept by shift (Fenwick trees).
+        std::vector<int64_t> shift;
+        for (const auto* w : free) shift.push_back(w->v_at - w->u_at);
+        std::vector<int64_t> all = shift;
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        std::vector<Best> below(all.size() + 1), above(all.size() + 1);
+        const auto best_of = [](const std::vector<Best>& tree, size_t i) {
+            Best b;
+            for (; i > 0; i &= i - 1) if (tree[i].value > b.value) b = tree[i];
+            return b;
+        };
+        const auto put = [](std::vector<Best>& tree, size_t i, Best b) { for (; i < tree.size(); i += i & (~i + 1)) if (b.value > tree[i].value) tree[i] = b; };
+        std::vector<size_t> first(free.size());
+        int64_t most = 0;
+        size_t last = 0;
+        for (size_t i = 0; i < free.size(); ++i) {
+            const size_t at = (size_t)(std::lower_bound(all.begin(), all.end(), shift[i]) - all.begin()) + 1, back = all.size() + 1 - at;
+            int64_t value = 0;
+            first[i] = i;
+            const Best lower = best_of(below, at), higher = best_of(above, back);
+            if (lower.value - shift[i] > value) { value = lower.value - shift[i]; first[i] = lower.from; }
+            if (higher.value + shift[i] > value) { value = higher.value + shift[i]; first[i] = higher.from; }
+            value += stride;
+            put(below, at, {value + shift[i], first[i]});
+            put(above, back, {value - shift[i], first[i]});
+            if (value > most) { most = value; last = i; }
+        }
+        const auto *x = free[first[last]], *y = free[last];
+        const int64_t v_beg = std::min(x->v_at, y->v_at), v_end = std::max(x->v_at, y->v_at) + word;
+        const int64_t beside = std::min(y->u_at + word - x->u_at, v_end - v_beg);
+        const int64_t apart = std::min(x->u_at, v_beg) + std::min(length[u] - y->u_at - word, length[v] - v_end);
+        share = (double)free.size() / (double)(g.end - g.beg) * (double)beside / (double)(beside + std::max<int64_t>(0, apart));
+        take(u, x->u_at, y->u_at + word);
+        if (g.opposite) take(v, length[v] - v_end, length[v] - v_beg);
+        else take(v, v_beg, v_end);
+    }
+    return shares;
+}
+
 // A doubleton in different one-copy contigs has two possible explanations:
 // competing alleles or two visits along the same chromosome. Count a word
 // for co-placement exactly when a non-repeating end walk spells both copies
-// on that strand. Otherwise it votes for opposing copies. Even if several
+// on that strand. Otherwise it votes for opposing copies, as far as the two
+// are alleles (see allelic_shares; a pair that is not listed is). Even if several
 // paths work, a word contributes only once. Terminal spans are in bases too.
 inline Weights sequence_links(size_t n, const Terminals& ends,
                               const std::map<size_t, size_t>& first_port,
-                              const StrandCounts& counts) {
+                              const StrandCounts& counts, const Shares& shares = {}) {
     Weights graph;
     ExitPaths path(n);
     for (const auto& [term, span] : ends.span) {
@@ -184,7 +283,8 @@ inline Weights sequence_links(size_t n, const Terminals& ends,
             auto& w = graph[begin->first];
             for (size_t d = 0; d != 2; ++d) {
                 const auto count = begin->second[d];
-                w += along[i][d] ? count : -count;
+                const auto alleles = shares.find(begin->first);
+                w += along[i][d] ? count : -(alleles == shares.end() ? count : std::llround(alleles->second[d] * (double)count));
             }
         }
     }

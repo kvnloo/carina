@@ -969,7 +969,7 @@ public:
                 {
                     std::vector<std::vector<uint64_t>> mine(kShards);
                     #pragma omp for schedule(dynamic, 16) nowait
-                    for (size_t i = 0; i < batch.size(); ++i) words(batch[i], [&](uint64_t x) { mine[x % kShards].push_back(x); });
+                    for (size_t i = 0; i < batch.size(); ++i) words(batch[i], k_, [&](uint64_t x) { mine[x % kShards].push_back(x); });
                     #pragma omp critical(carina_word_counts)
                     for (size_t s = 0; s < kShards; ++s) found_[s].insert(found_[s].end(), mine[s].begin(), mine[s].end());
                 }
@@ -1008,14 +1008,10 @@ public:
             return {least, most, typical};
         }
 
-    private:
-        int k_;
-        std::vector<std::vector<uint64_t>> found_;
-        std::vector<std::vector<Word>> counts_;
-
+        // Every word of `k` bases of a sequence.
         template <class Visit>
-        void words(const std::string& s, const Visit& visit) const {
-            const uint64_t mask = (1ULL << (2 * k_)) - 1ULL;
+        static void words(const std::string& s, int k, const Visit& visit) {
+            const uint64_t mask = (1ULL << (2 * k)) - 1ULL;
             uint64_t forward = 0, back = 0;
             int run = 0;
             for (const char ch : s) {
@@ -1023,10 +1019,16 @@ public:
                 if (!at) { run = 0; continue; }
                 const uint64_t c = carina::base2code(ch);
                 forward = ((forward << 2) | c) & mask;
-                back = (back >> 2) | ((3ULL - c) << (2 * (k_ - 1)));
-                if (++run >= k_) visit(yak_hash64(std::min(forward, back), mask));
+                back = (back >> 2) | ((3ULL - c) << (2 * (k - 1)));
+                if (++run >= k) visit(yak_hash64(std::min(forward, back), mask));
             }
         }
+
+    private:
+        int k_;
+        std::vector<std::vector<uint64_t>> found_;
+        std::vector<std::vector<Word>> counts_;
+
         void settle(size_t s) {
             auto& f = found_[s];
             if (f.empty()) return;
@@ -1050,6 +1052,7 @@ public:
     // its two haplotypes only, is on the other: as far as that shows in how often it is read, with an error in 20.
     bool learn_from_reads(const std::string& paternal, const std::string& maternal, const PackedReadStore& child, int n_threads) {
         active = false;
+        seen_in = {};
         k = 31;
         k_mask = (1ULL << (2 * k)) - 1ULL;
         std::array<WordCounts, 2> of{WordCounts(k), WordCounts(k)};
@@ -1066,6 +1069,7 @@ public:
                 return false;
             }
             usual[h] = of[h].usual();
+            if (!paths[h].empty()) for (const auto& w : of[h][0]) if (w.n >= (uint64_t)usual[h][0]) seen_in[h].push_back(w.x);
             // Every place of either haplotype of a parent has to be covered, or what is missing in its reads says nothing.
             if (!paths[h].empty() && usual[h][2] < 12) {
                 std::cerr << "[ERROR] Too few " << role[h] << " reads: a typical 31-mer is seen " << usual[h][2] << " times in " << paths[h] << "; at least 12 are needed.\n";
@@ -1121,6 +1125,47 @@ public:
         std::cerr << "[CARINA-TRIO] Learned parental hap-mers (k=" << k << " cnt=" << usual[0][0] << ".." << usual[0][1] << "/" << usual[1][0] << ".." << usual[1][1]
                   << "): hap1=" << n_hap1_kmers << " hap2=" << n_hap2_kmers << "\n";
         return true;
+    }
+
+    // The words of either parent whose reads were given that are no errors, whether the other parent has them or not:
+    // those of the first shard, sorted.
+    std::array<std::vector<uint64_t>, 2> seen_in;
+    // Can the child have a haplotype from this parent (0: the father)? Then at least half of what its reads show, errors
+    // aside, is in the parent, however alike the parents are; of a stranger or a mixed-up sample next to nothing is. The
+    // line is drawn half-way. What the child shows twice is taken for no error.
+    bool may_be_parent(size_t h, const PackedReadStore& child, int n_threads) const {
+        std::vector<uint64_t> shown = sampled_words(child, k, n_threads);
+        std::sort(shown.begin(), shown.end());
+        uint64_t all = 0, found = 0;
+        for (size_t i = 0, j = 0; i < shown.size(); i = j) {
+            while (j < shown.size() && shown[j] == shown[i]) ++j;
+            if (j - i < 2) continue;
+            all += j - i;
+            if (std::binary_search(seen_in[h].begin(), seen_in[h].end(), shown[i])) found += j - i;
+        }
+        return all > 0 && 4 * found >= all;
+    }
+
+    // One in WordCounts::kShards of the words of a sequence, by their hash.
+    template <class Visit>
+    static void sample_words(const std::string& s, int k, const Visit& visit) {
+        WordCounts::words(s, k, [&](uint64_t x) { if (x % WordCounts::kShards == 0) visit(x); });
+    }
+    static std::vector<uint64_t> sampled_words(const PackedReadStore& reads, int k, [[maybe_unused]] int n_threads) {
+        std::vector<uint64_t> all;
+        #pragma omp parallel num_threads(n_threads)
+        {
+            std::vector<uint64_t> mine;
+            std::string s;
+            #pragma omp for schedule(dynamic, 128) nowait
+            for (uint32_t r = 0; r < (uint32_t)reads.size(); ++r) {
+                reads.decode_seq(r, s);
+                sample_words(s, k, [&](uint64_t x) { mine.push_back(x); });
+            }
+            #pragma omp critical(carina_sampled_words)
+            all.insert(all.end(), mine.begin(), mine.end());
+        }
+        return all;
     }
 
     // Strided lookup (default stride 4 samples 7-8 distinct k-mers across each variant position)

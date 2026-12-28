@@ -415,17 +415,21 @@ static inline uint64_t polish_contigs(
         }
         raw_store.release_page_cache();
     }
+    carina::trim_heap();
 
     std::vector<VoteSweep> sweeps((size_t)nt);
     struct Tile { int cid; size_t start, stop; };
-    auto sweep_tile = [&](size_t tile, VoteSweep& sweep) {
+    auto sweep_tile = [&](size_t tile, VoteSweep& sweep, bool consume = false) {
         const int cid = (int)(std::upper_bound(tile_base.begin(), tile_base.end(), tile) - tile_base.begin()) - 1;
         const auto& CR = c_rle[(size_t)cid];
         const size_t start = (tile - tile_base[(size_t)cid]) * kVoteTile, stop = std::min(CR.bases.size(), start + kVoteTile);
         sweep.reset(stop - start, !contigs[(size_t)cid].is_circular);
-        for (const auto& stream : streams) {
+        for (auto& stream : streams) {
             const auto it = stream.find(tile);
-            if (it != stream.end()) sweep.merge(it->second, CR, start);
+            if (it != stream.end()) {
+                sweep.merge(it->second, CR, start);
+                if (consume) RangeVotes{}.swap(it->second);
+            }
         }
         sweep.sweep(CR, start);
         std::sort(sweep.long_runs.begin(), sweep.long_runs.end(), [](const LongRunObs& a, const LongRunObs& b) {
@@ -484,7 +488,7 @@ static inline uint64_t polish_contigs(
         #pragma omp parallel for num_threads(n_threads) reduction(+:all_ins,all_del,all_sub,all_hp) schedule(dynamic)
         for (size_t tile = first; tile < last; ++tile) {
             auto& sweep = sweeps[(size_t)omp_get_thread_num()];
-            const auto [cid, start, stop] = sweep_tile(tile, sweep);
+            const auto [cid, start, stop] = sweep_tile(tile, sweep, true);
             const auto& CR = c_rle[(size_t)cid];
             const bool have_cov = !contigs[(size_t)cid].is_circular;
             const auto& votes = sweep.votes;
@@ -600,7 +604,9 @@ static inline uint64_t polish_contigs(
                 part.last_run = call_run;
                 if (rcv >= kConfirmed) shown_at(pol_before);
             }
+            if (sweep.ins.bases.capacity() > 65536u) { Insertions{}.obs.swap(sweep.ins.obs); std::vector<uint8_t>().swap(sweep.ins.bases); std::vector<uint16_t>().swap(sweep.ins.runs); }
         }
+        carina::trim_heap();
 
         #pragma omp parallel for num_threads(n_threads) schedule(static)
         for (int t = 0; t < nt; ++t) for (size_t tile = first; tile < last; ++tile) streams[(size_t)t].erase(tile);

@@ -17,8 +17,17 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace carina {
+
+static inline void trim_heap() noexcept {
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+}
 
 static inline char comp_base(char c) {
     switch (c) {

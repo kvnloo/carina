@@ -1793,3 +1793,38 @@ def test_a_read_of_long_homopolymers_beside_others(tmp_path: Path) -> None:
     _write_fq(fq, reads + [("tail", tail, "I" * len(tail))])
     res = assemble(fq, tmp_path / "asm.fa", threads=1)
     assert res.n_contigs >= 1 and res.total_bp > 8000
+
+
+def test_multi_low_copy_circular_plasmids_monotone_preserved(tmp_path):
+    """Monotone per-contig replicon filter: 100x chr + K in {1, 2, 3} 7x closed circular plasmids keeps all 1+K circles."""
+    import random
+    rng = random.Random(20261227)
+    chrom = "".join(rng.choice("ACGT") for _ in range(100_000))
+    plasmids = ["".join(rng.choice("ACGT") for _ in range(40_000)) for _ in range(3)]
+
+    def _sim(seq, cov, seed, prefix):
+        r = random.Random(seed)
+        L = len(seq)
+        dbl = seq + seq
+        rlen = 8_000
+        n_reads = max(1, int(cov * L / rlen))
+        out = []
+        for i in range(n_reads):
+            st = r.randrange(L)
+            s = dbl[st:st + rlen]
+            if r.random() < 0.5:
+                s = s.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+            out.append(f"@{prefix}_{i}\n{s}\n+\n{'I' * len(s)}\n")
+        return out
+
+    chr_reads = _sim(chrom, 100, 11, "chr")
+    pl_reads = [_sim(p, 7, 22 + 11 * idx, f"p{idx + 1}") for idx, p in enumerate(plasmids)]
+    for k in (1, 2, 3):
+        fq = tmp_path / f"chr100_{k}x7x.fq"
+        fq.write_text("".join(chr_reads + [x for grp in pl_reads[:k] for x in grp]))
+        fa = tmp_path / f"asm_k{k}.fa"
+        res = assemble(reads=[str(fq)], out_fasta=str(fa), threads=4)
+        exp_n = 1 + k
+        exp_bp = 100_000 + 40_000 * k
+        assert res.n_contigs == exp_n, f"K={k}: expected {exp_n} circles, got {res.n_contigs} (tot={res.total_bp})"
+        assert abs(res.total_bp - exp_bp) <= 500, f"K={k}: expected ~{exp_bp} bp, got {res.total_bp}"

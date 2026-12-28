@@ -7,8 +7,13 @@ with inverse temperature beta_c calibrated by bisection on (1 / n) sum_{i != j} 
 
 Filters out ferromagnetic (all-same-sign) mean modes by requiring each phase-splitting
 eigenvector below the bulk edge to split nodes into two nontrivial groups (>= 2 nodes per
-sign) with genuinely negative mean cross-cut coupling (< -0.25 by default), returning K_loc = 1 on
-haploid all-agreeing matrices and K_loc in {2..6} on diploid/polyploid coupling matrices.
+sign) whose nonzero cross-cut couplings average below -0.25 (by default) of the mean absolute
+nonzero coupling. Modes that only cut a haplotype along its length (spatial harmonics of banded
+overlap graphs) add none: the pieces that the signs of all modes leave are joined again wherever
+they attract each other, and no more haplotypes are counted than there are groups of which every
+two repel each other. Both rules depend on ratios of couplings only, so K_loc(c * J) = K_loc(J)
+for every c > 0. Returns K_loc = 1 on haploid all-agreeing matrices and K_loc in {2..6} on
+diploid/polyploid coupling matrices.
 
 Note: This module is a standalone batched CPU/CUDA solver for downstream or custom
 spectral-phasing workflows; `carina_core` executes its built-in OpenMP C++ eigensolver.
@@ -20,17 +25,18 @@ import numpy as np
 
 
 def _calibrate_beta_cpu(J: np.ndarray, n_bisect: int = 36) -> float:
-    """Bisection solving (1 / n) * sum_{i != j} tanh(beta * J_ij)^2 = 1."""
+    """Bisection solving (1 / n) * sum_{i != j} tanh(beta * J_ij)^2 = 1, in units of the largest |J_ij|."""
     n = J.shape[0]
     if n < 2:
         return 1.0
     abs_J = np.abs(J)
     np.fill_diagonal(abs_J, 0.0)
     max_j = float(abs_J.max())
-    if max_j <= 1e-12:
+    if not max_j > 0.0:
         return 1.0
+    abs_J /= max_j
     lo = 0.0
-    hi = min(50.0, 6.0 / max_j)
+    hi = 6.0
     for _ in range(12):
         th = np.tanh(hi * abs_J)
         if float((th * th).sum()) / n >= 1.0 or hi >= 1e4:
@@ -44,7 +50,7 @@ def _calibrate_beta_cpu(J: np.ndarray, n_bisect: int = 36) -> float:
             lo = mid
         else:
             hi = mid
-    return 0.5 * (lo + hi)
+    return 0.5 * (lo + hi) / max_j
 
 
 def build_bethe_hessian_cpu(J: np.ndarray, beta: float | None = None) -> tuple[np.ndarray, float]:
@@ -63,6 +69,49 @@ def build_bethe_hessian_cpu(J: np.ndarray, beta: float | None = None) -> tuple[n
     return H, float(beta)
 
 
+def _largest_clique(adjacent: np.ndarray) -> int:
+    """Size of the largest set of vertices of which every two are adjacent."""
+
+    def grow(size: int, open_: list[int]) -> int:
+        best = size
+        for i, v in enumerate(open_):
+            if size + len(open_) - i <= best:
+                break
+            best = max(best, grow(size + 1, [w for w in open_[i + 1 :] if adjacent[v, w]]))
+        return best
+
+    return grow(0, list(range(adjacent.shape[0])))
+
+
+def _count_repelling_groups(J: np.ndarray, sides: list[np.ndarray], scale: float, cross_cut_thr: float) -> int:
+    """How many groups of nodes repel each other, once the pieces that attract each other are joined.
+
+    The pieces are the nodes on the same side of every cut. Two pieces of one haplotype, side by side along
+    it, attract each other; pieces of it that are far apart share no coupling and are joined through the others.
+    """
+    _, piece = np.unique(np.stack(sides, axis=1), axis=0, return_inverse=True)
+    member = np.eye(int(piece.max()) + 1, dtype=np.float64)[piece.reshape(-1)]
+    total = member.T @ J @ member
+    edges = member.T @ (J != 0.0).astype(np.float64) @ member
+    size = member.sum(axis=0)
+    while total.shape[0] > 1:
+        between = total.copy()
+        np.fill_diagonal(between, -np.inf)
+        a, b = sorted(np.unravel_index(int(np.argmax(between)), between.shape))
+        if not between[a, b] > 0.0:
+            break
+        for m in (total, edges):
+            m[a] += m[b]
+            m[:, a] += m[:, b]
+        size[a] += size[b]
+        keep = np.arange(total.shape[0]) != b
+        total, edges, size = total[np.ix_(keep, keep)], edges[np.ix_(keep, keep)], size[keep]
+    large = size >= 2
+    total, edges = total[np.ix_(large, large)], edges[np.ix_(large, large)]
+    np.fill_diagonal(edges, 0.0)
+    return _largest_clique((edges > 0.0) & (total < cross_cut_thr * scale * edges))
+
+
 def _count_phase_modes_cpu(
     J: np.ndarray,
     evals: np.ndarray,
@@ -72,7 +121,13 @@ def _count_phase_modes_cpu(
 ) -> int:
     """Count negative eigenvalues whose eigenvectors represent genuine anti-correlated phase splits."""
     n = J.shape[0]
-    n_modes = 0
+    J = J.copy()
+    np.fill_diagonal(J, 0.0)
+    nonzero = J != 0.0
+    if not nonzero.any():
+        return 1
+    scale = float(np.abs(J[nonzero]).mean())
+    sides = []
     for m in range(min(n, 8)):
         if evals[m] >= bulk_margin:
             break
@@ -84,9 +139,12 @@ def _count_phase_modes_cpu(
         if n_pos < 2 or n_neg < 2:
             continue  # ferromagnetic mean mode (all-same-sign) -> NOT a phase split!
         cross = J[np.ix_(pos, neg)]
-        if cross.size > 0 and float(cross.mean()) < cross_cut_thr:
-            n_modes += 1
-    return max(1, min(6, 1 + n_modes))
+        cross = cross[cross != 0.0]
+        if cross.size > 0 and float(cross.mean()) < cross_cut_thr * scale:
+            sides.append(pos)
+    if not sides:
+        return 1
+    return max(1, min(6, 1 + len(sides), _count_repelling_groups(J, sides, scale, cross_cut_thr)))
 
 
 def bethe_hessian_spectral_rank(
@@ -155,10 +213,11 @@ def bethe_hessian_spectral_rank_batch(
     if betas is None:
         abs_J = Jt.abs()
         max_j_raw = abs_J.amax(dim=(1, 2))
-        is_zero = max_j_raw <= 1e-12
-        max_j = max_j_raw.clamp(min=1e-12)
+        is_zero = max_j_raw == 0.0
+        max_j = torch.where(is_zero, torch.ones_like(max_j_raw), max_j_raw)
+        abs_J = abs_J / max_j.view(B, 1, 1)
         lo = torch.zeros(B, dtype=torch.float64, device=dev)
-        hi = torch.clamp(6.0 / max_j, max=50.0)
+        hi = torch.full_like(lo, 6.0)
         for _ in range(12):
             th = torch.tanh(hi.view(B, 1, 1) * abs_J)
             val = (th * th).sum(dim=(1, 2)) / float(N)
@@ -169,7 +228,7 @@ def bethe_hessian_spectral_rank_batch(
             val = (th * th).sum(dim=(1, 2)) / float(N)
             lo = torch.where(val < 1.0, mid, lo)
             hi = torch.where(val >= 1.0, mid, hi)
-        beta_t = torch.where(is_zero, torch.ones_like(lo), 0.5 * (lo + hi))
+        beta_t = torch.where(is_zero, torch.ones_like(lo), 0.5 * (lo + hi) / max_j)
     else:
         beta_t = torch.as_tensor(betas, dtype=torch.float64, device=dev)
 

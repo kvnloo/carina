@@ -103,6 +103,7 @@ struct UnitigNode {
     CopyClass copy_class = CopyClass::ONE_N;
     int32_t copies = 0;          // times the genome walks it (0 = not solved yet)
     double found = 0.0, expected = 0.0; // reads on it, and how many these walks let expect
+    LocusScale apart; // the depth at which its copies are counted, if its piece has one of its own
     std::vector<int32_t> contigs; // once contigs are written: those it consists of (2 * contig + strand; < 0: not written)
     bool alive = true;
     bool duplicated = false;
@@ -173,7 +174,8 @@ struct StringGraphEngine {
     uint32_t n_unphased = 0;             // places where the pairing of two walks was guessed
     double join_bar = 0.0;               // evidence that makes a join as reliable as an ordinary overlap (nats)
     bool likeliest = false;              // for the primary contigs: pass a repeat twice wherever that is the likelier reading
-    double flow_depth = 0.0;             // single-copy depth
+    double flow_depth = 0.0;             // single-copy depth, but for pieces with one of their own (see scale_of)
+    double flow_alike = 0.0;             // learned share of reads from like artefacts / foreign DNA
     double locus_depth = 0.0;            // total depth of one locus
     double mean_read_rle = 1.0;
     std::vector<uint32_t> rival_off;     // reads that contradict a read, by read (CSR over local reads)
@@ -194,6 +196,11 @@ struct StringGraphEngine {
     ) : store(s), ovl(o), trio(t), n_threads(std::max(1, nt)), N((uint32_t)s.size()) {}
 
     int32_t n_units() const noexcept { return (int32_t)unitigs.size(); }
+    // The single-copy depth where a unitig is, and the total depth of a locus there.
+    LocusScale scale_of(int32_t uid) const {
+        const auto& own = unitigs[(size_t)uid].apart;
+        return own.depth > 0.0 ? own : LocusScale{flow_depth, locus_depth};
+    }
 
     int32_t est_rle_to_bp(int32_t rle) const noexcept {
         return std::max<int32_t>(1, (int32_t)std::llround((double)rle * rle_to_raw));
@@ -1505,7 +1512,7 @@ struct StringGraphEngine {
         };
         auto end = [&](int32_t p) { return model.end_cost(sol, (size_t)p); };
         auto alone = [&](const Partner& w) { // its walk ends: then the sequence it shared lies at another locus as well
-            return w.exit < 0 ? 0.0 : end(w.exit) + std::max(0.0, -std::log(CopyFlowModel::other_loci(model.places_of((size_t)w.edge), sol.locus)));
+            return w.exit < 0 ? 0.0 : end(w.exit) + std::max(0.0, -std::log(CopyFlowModel::other_loci(model.places_of((size_t)w.edge), sol.locus_of((size_t)w.exit >> 1))));
         };
         auto left_over = [&](const Partner& p2, const Partner& q2, double overlap) { // cheapest way to place the two partners
             double c = alone(p2) + alone(q2);
@@ -1518,6 +1525,7 @@ struct StringGraphEngine {
         for (size_t k = 0; k < edges.size(); ++k) {
             const int32_t p = edges[k].a, q = edges[k].b ^ 1;
             if (sol.walks.flow[k] > 0 || sol.walks.copies[(size_t)(p >> 1)] == 0 || sol.walks.copies[(size_t)(q >> 1)] == 0) continue;
+            if (!(sol.scale_of((size_t)(p >> 1)) == sol.scale_of((size_t)(q >> 1)))) continue; // no molecule is there at two depths
             double against = HUGE_VAL;
             for (const auto& p2 : partners(p)) for (const auto& q2 : partners(q)) {
                 if (p2.exit < 0 && q2.exit < 0) continue; // both walks end here rather than use it
@@ -1766,7 +1774,7 @@ struct StringGraphEngine {
             for(size_t lo=0,hi=1;hi<=length;++hi){
                 if(hi<length && port[full.onodes[hi-1]]!=-2)continue;
                 const int32_t s=lo?n_units():u;
-                UnitigNode part;part.id=s;part.copies=1;
+                UnitigNode part;part.id=s;part.copies=1;part.apart=full.apart;
                 part.onodes.assign(full.onodes.begin()+lo,full.onodes.begin()+hi);
                 part.ovls.assign(full.ovls.begin()+lo,full.ovls.begin()+hi-1);
                 part.found=full.found*(double)(hi-lo)/(double)length;
@@ -1824,6 +1832,7 @@ struct StringGraphEngine {
         const CopyFlowSolution sol = model.solve();
         join_bar = -std::log(sol.stop);
         flow_depth = out.est_1n_depth = sol.depth;
+        flow_alike = sol.alike;
         locus_depth = sol.locus;
         const auto reads = model.reads_found_and_expected(sol);
         for (size_t i = 0; i < uid_of.size(); ++i) {
@@ -1831,6 +1840,7 @@ struct StringGraphEngine {
             U.copies = sol.walks.copies[i];
             U.found = reads[i][0];
             U.expected = reads[i][1];
+            if (!sol.apart.empty()) U.apart = sol.apart[i];
         }
         std::vector<uint8_t> keep(in.edges.size(), 0u);
         for (size_t k = 0; k < keep.size(); ++k) keep[k] = sol.walks.flow[k] > 0 ? 1u : 0u;
@@ -1896,13 +1906,13 @@ struct StringGraphEngine {
         return (double)rle / mean_read_rle;
     }
     // Evidence (nats) that a unitig lies at one locus: `depth` reads over it are those of one, and not of one more copy.
-    double one_locus(int32_t uid, double depth) const { return walk_reads(uid) * (flow_depth - depth * std::log1p(flow_depth / locus_depth)); }
+    double one_locus(int32_t uid, double depth) const { const auto [one, all] = scale_of(uid); return walk_reads(uid) * (one - depth * std::log1p(one / all)); }
     // The same where several walks pass, each with its own reads: also those that differ too much to be aligned need room.
-    double one_locus_of(int32_t uid, int32_t passing) const { return one_locus(uid, std::max((double)unitigs[(size_t)uid].mean_tot_depth, flow_depth * (double)passing)); }
-    bool room_for(int32_t passing) const { return (double)passing * std::log1p(flow_depth / locus_depth) < 1.0; } // else that is never positive
+    double one_locus_of(int32_t uid, int32_t passing) const { return one_locus(uid, std::max((double)unitigs[(size_t)uid].mean_tot_depth, scale_of(uid).depth * (double)passing)); }
+    bool room_for(int32_t uid, int32_t passing) const { const auto [one, all] = scale_of(uid); return (double)passing * std::log1p(one / all) < 1.0; } // else that is never positive
     // A hub that belongs to one parent is no sequence of the other, however deep it is. For a walk of the other one through it
     // speak two overlaps and the coverage missing without it; if walks end in it, one overlap.
-    bool of_other_parent(int32_t hub, int32_t way, bool ends) const { return parent_conflict(hub, way) > (ends ? join_bar : 2.0 * join_bar + flow_depth); }
+    bool of_other_parent(int32_t hub, int32_t way, bool ends) const { return parent_conflict(hub, way) > (ends ? join_bar : 2.0 * join_bar + scale_of(hub).depth); }
     // Evidence that two ways side by side (exits `a` and `b` facing away from the junction) are the two haplotypes of one
     // locus. They are two versions of one sequence if parents mark them differently, if they run between the same
     // neighbours, or if most reads of the shorter one contradict a read of the other. They lie at one locus if it has room
@@ -2076,7 +2086,8 @@ struct StringGraphEngine {
         if (j.hub >= 0 || j.in[1] >= 0) return 0.0;
         double total = 0.0;
         for (int32_t exit : {j.in[0], j.ex[0] ^ 1, j.ex[1] ^ 1}) total += (double)ovl.tot_depth[end_read(exit)] / 3.0;
-        return flow_depth * std::min(1.0, total / locus_depth) * (double)(j.ex_ovl[0] - j.ex_ovl[1]) / mean_read_rle;
+        const auto [one, all] = scale_of(j.in[0] >> 1);
+        return one * std::min(1.0, total / all) * (double)(j.ex_ovl[0] - j.ex_ovl[1]) / mean_read_rle;
     }
 
     // A chromosome passes a hub in tandem (see above): every passage but the last two, and the loop that follows it, become
@@ -2714,7 +2725,7 @@ struct StringGraphEngine {
         auto copies = [&](int32_t ou) { return unitigs[(size_t)(ou >> 1)].copies; };
         auto versions = [&](std::vector<Way> ways, int32_t passing) { // evidence that these are haplotypes of one locus: that of the weakest
             std::stable_sort(ways.begin(), ways.end(), [&](const Way& a, const Way& b) { return unitigs[(size_t)(a.exit >> 1)].onodes.size() > unitigs[(size_t)(b.exit >> 1)].onodes.size(); });
-            double least = ways.size() < 2 || !room_for(passing) ? -HUGE_VAL : HUGE_VAL;
+            double least = ways.size() < 2 || !room_for(ways[0].exit >> 1, passing) ? -HUGE_VAL : HUGE_VAL;
             for (size_t k = 1; k < ways.size() && least > -HUGE_VAL; ++k) {
                 double best = -HUGE_VAL;
                 for (size_t i = 0; i < k; ++i) best = std::max(best, two_haplotypes(ways[i].exit, ways[k].exit, passing, walks));
@@ -2763,11 +2774,11 @@ struct StringGraphEngine {
             p.guess = p.in.size() > 1 && p.ex.size() > 1;
             std::stable_sort(p.in.begin(), p.in.end(), [&](const Way& a, const Way& b) { return goes_on(a.exit) > goes_on(b.exit); }); // see crosswise_goes_on
             std::stable_sort(p.ex.begin(), p.ex.end(), [&](const Way& a, const Way& b) { return goes_on(a.exit) > goes_on(b.exit); });
-            if (!known || p.in.size() + p.ex.size() < 2 || (p.in.size() == 1 && p.ex.size() == 1) || (p.guess && (plain || !room_for(U.copies)))) continue;
+            if (!known || p.in.size() + p.ex.size() < 2 || (p.in.size() == 1 && p.ex.size() == 1) || (p.guess && (plain || !room_for(uid, U.copies)))) continue;
             add(std::move(p), U.copies);
         }
         for (const Crossroads& c : all) { // crossings without one, each once
-            if (c.walks == 0 || c.counted || !room_for(c.walks)) continue;
+            if (c.walks == 0 || c.counted || !room_for(c.from[0] >> 1, c.walks)) continue;
             const bool pair = c.walks == 2 && c.from.size() == 2; // judged in settle_junctions
             const int32_t first = *std::min_element(c.from.begin(), c.from.end()), mirrored = *std::min_element(c.to.begin(), c.to.end(), [](int32_t a, int32_t b) { return (a ^ 1) < (b ^ 1); }) ^ 1;
             if (pair || mirrored < first) continue;
@@ -2907,6 +2918,7 @@ struct StringGraphEngine {
         for (const ContigChain& chain : chains) {
             c.rows.push_back(chain.reads(rows));
             c.length.push_back(chain.length);
+            c.scale.push_back(scale_of(uid_of[chain.parts[0].contig]));
             c.circular.push_back(chain.parts.size() == 1 && out.all_contigs[chain.parts[0].contig].is_circular ? 1u : 0u);
         }
         // Which reads hold versions of the same sequence: those that contradict each other.
@@ -2926,8 +2938,6 @@ struct StringGraphEngine {
         std::partial_sum(c.version_off.begin(), c.version_off.end(), c.version_off.begin());
         for (int32_t r = 0; r < M; ++r) c.runs.push_back(runs(local2global[(size_t)r]));
         c.read_length = mean_read_rle * rle_to_raw;
-        c.depth = flow_depth;
-        c.locus = locus_depth;
         c.bar = join_bar;
         const PrimaryWalks chosen(c, n_threads);
         std::vector<std::vector<PrimaryPiece>> walks;
@@ -3050,22 +3060,33 @@ struct StringGraphEngine {
         // may show other DNA in the sample. A contig whose reads are nearer to one than to the genome's depth, in ratio, is from there or from a
         // molecule of which the genome has few: it is taken for foreign where more contigs are like that than not.
         // Canonical order: longest first, then by sequence.
-        auto shown_by = [&](const UnitigNode& U, double reads) {
+        const bool has_span_compat = (ovl.span_compat_depth.size() == N);
+        auto shown_by = [&](const UnitigNode& U, double reads, bool span_checked = false) {
             double all = 0.0, shown = 0.0;
             for (size_t k = 0; k < U.onodes.size(); ++k) {
                 const uint32_t r = local2global[(size_t)(U.onodes[k] >> 1)];
                 const int32_t before = k > 0 ? U.ovls[k - 1] : U.is_circular ? U.wrap_ovl : 0;
                 const double adds = std::max(0.0, (double)store.meta[r].rle_len - (double)before);
                 all += adds;
-                if ((double)ovl.compat_depth[r] >= reads) shown += adds;
+                const double cd = (span_checked && has_span_compat) ? (double)ovl.span_compat_depth[r] : (double)ovl.compat_depth[r];
+                if (cd >= reads) shown += adds;
             }
             return 2.0 * shown >= all;
         };
+        // Uniform monotone per-contig consensus & artefact-depth filter:
+        // Every contig (linear or circular) with >= kConsensus read support is kept unless its
+        // span-consistent depth sits below the CopyFlow-learned artefact/foreign depth
+        // (flow_depth * flow_alike). Because the predicate depends strictly on each contig and
+        // the global flow model, adding unrelated replicons never flips another contig's decision.
+        const double artefact_bar = std::max((double)kConsensus, flow_depth * flow_alike);
         std::vector<size_t> order;
         order.reserve(R);
-        for (size_t i = 0; i < R; ++i) if (seqs[i].size() >= 250 && shown_by(unitigs[(size_t)cand_uids[i]], kConsensus)) order.push_back(i);
-        const auto few = std::stable_partition(order.begin(), order.end(), [&](size_t i) { return shown_by(unitigs[(size_t)cand_uids[i]], std::max((double)kConsensus, std::sqrt(flow_depth))); });
-        if (order.end() - few > few - order.begin()) order.erase(few, order.end());
+        for (size_t i = 0; i < R; ++i) {
+            const auto& U = unitigs[(size_t)cand_uids[i]];
+            if (seqs[i].size() < 250 || !shown_by(U, kConsensus, false)) continue;
+            if (artefact_bar > (double)kConsensus && !shown_by(U, artefact_bar, true)) continue;
+            order.push_back(i);
+        }
         for (const auto& s : seqs) out.n_dropped_bp += (uint64_t)s.size();
         for (const size_t i : order) out.n_dropped_bp -= (uint64_t)seqs[i].size();
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
@@ -3163,7 +3184,7 @@ struct StringGraphEngine {
         // Combines significant autocorrelation-corrected parental LLR (|llr| >= 4*ln(2)),
         // gauge-aligned BP belief, and saturated nat-scaled allelic-partner votes.
         // One genome or two: a locus has as many reads as two copies of the genome give, or as one.
-        const bool is_diploid = trio.active || !mapped_hic.empty() || !mapped_ul.empty() || locus_depth > poisson_1n_2n_boundary(flow_depth);
+        const bool phased = trio.active || !mapped_hic.empty() || !mapped_ul.empty();
         const double kStrongPolarity = strong_trio_llr_threshold();
         std::vector<Owner> owner(K, Owner::SHARED_2N);
         std::vector<uint8_t> decided(K, 0u);
@@ -3202,6 +3223,8 @@ struct StringGraphEngine {
             const size_t slen = seqs[idx].size();
 
 
+            const auto [one, all] = scale_of(uid);
+            const bool is_diploid = phased || all > poisson_1n_2n_boundary(one);
             if (!is_diploid) {
                 owner[k] = Owner::SHARED_2N;
                 decided[k] = 1u;
@@ -3340,7 +3363,7 @@ static inline AssemblyOutput assemble_string_graph(
     std::cerr << "[CARINA-V10-FLOW] unitigs=" << sol.walks.copies.size() << " overlaps=" << sol.walks.flow.size()
               << " depth=" << std::fixed << std::setprecision(2) << sol.depth << " locus_depth=" << sol.locus
               << " artefact_rate=" << std::setprecision(5) << sol.eps << " artefact_share=" << sol.alike << std::setprecision(3) << " minor_rate=" << std::setprecision(5) << sol.minor
-              << " walk_ends=" << sol.walks.n_ends << " unlisted_rivals=" << eng.n_unlisted_rivals << " unbalanced=" << sol.walks.n_unbalanced << " rounds=" << sol.n_rounds << "\n";
+              << " walk_ends=" << sol.walks.n_ends << " own_depth=" << std::count_if(sol.apart.begin(), sol.apart.end(), [](const auto& a) { return a.depth > 0.0; }) << " unlisted_rivals=" << eng.n_unlisted_rivals << " unbalanced=" << sol.walks.n_unbalanced << " rounds=" << sol.n_rounds << "\n";
     eng.export_view_and_invoke_hook(external_ev, pre_unzip_hook, out);
     eng.settle_all_junctions(out);
     eng.emit_final_assembly(out);

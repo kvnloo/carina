@@ -22,10 +22,14 @@
 #include <sstream>
 #include <string>
 #include <limits>
+#include <optional>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 using namespace carina;
 
@@ -78,10 +82,61 @@ static PeekFileResult peek_seq_file(const std::string& path, size_t long_enough)
     return res;
 }
 
+// How much of some reads contigs hold: of one in 256 of the 31-mers of the reads, how many are in the contigs.
+struct HeldWords {
+    static constexpr int kWord = 31;
+    std::vector<uint64_t> in_contigs;
+
+    template <class Contigs, class Sequence>
+    HeldWords(const Contigs& contigs, const Sequence& sequence, [[maybe_unused]] int n_threads) {
+        #pragma omp parallel num_threads(n_threads)
+        {
+            std::vector<uint64_t> mine;
+            #pragma omp for schedule(dynamic, 1) nowait
+            for (size_t i = 0; i < contigs.size(); ++i) carina_ext::TrioYakFilter::sample_words(sequence(contigs[i]), kWord, [&](uint64_t x) { mine.push_back(x); });
+            #pragma omp critical(carina_held_words)
+            in_contigs.insert(in_contigs.end(), mine.begin(), mine.end());
+        }
+        std::sort(in_contigs.begin(), in_contigs.end());
+        in_contigs.erase(std::unique(in_contigs.begin(), in_contigs.end()), in_contigs.end());
+    }
+    struct Count { uint64_t held = 0, all = 0; };
+    Count of(const carina_ext::PackedReadStore& reads, [[maybe_unused]] int n_threads) const {
+        uint64_t held = 0, all = 0;
+        #pragma omp parallel num_threads(n_threads) reduction(+ : held, all)
+        {
+            std::string s;
+            #pragma omp for schedule(dynamic, 128)
+            for (uint32_t r = 0; r < (uint32_t)reads.size(); ++r) {
+                reads.decode_seq(r, s);
+                carina_ext::TrioYakFilter::sample_words(s, kWord, [&](uint64_t x) { ++all; held += std::binary_search(in_contigs.begin(), in_contigs.end(), x); });
+            }
+        }
+        return {held, all};
+    }
+};
+
+// The contigs of the short-read engine as two haplotype sets, if these are wanted.
+static bool write_short_haplotypes(const std::vector<carina::v10::ContigRecord>& contigs, const std::string& out_hap1, const std::string& out_hap2) {
+    if (out_hap1.empty() && out_hap2.empty()) return true;
+    const auto sets = split_alleles(contigs);
+    return (out_hap1.empty() || carina::v10::write_fasta_records(out_hap1, sets[0])) && (out_hap2.empty() || carina::v10::write_fasta_records(out_hap2, sets[1]));
+}
+
+static bool read_contigs(const std::string& path, std::vector<carina::v10::ContigRecord>& contigs) {
+    return carina_ext::visit_reads(path, [&](std::string&& s, std::string&&) {
+        contigs.push_back({"ctg_" + std::to_string(contigs.size() + 1), std::move(s)});
+        return true;
+    });
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> fq1_list;
     std::vector<std::string> ul_list, h1_list, h2_list;
     std::string fq2, out_fa, out_gfa, out_stats;
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 4 * 1024 * 1024);
+#endif
     std::string maternal_fq, paternal_fq, out_hap1, out_hap2, out_primary, out_joins;
     std::string hap1_yak, hap2_yak, tmp_dir;
     bool force_ext_mem = false;
@@ -275,13 +330,7 @@ int main(int argc, char** argv) {
         int rc = carina_short::assemble_short_multik(fq1, fq2, out_fa, out_gfa, out_stats, n_threads);
         if (rc == 0 && (!out_hap1.empty() || !out_hap2.empty())) {
             std::vector<carina::v10::ContigRecord> contigs;
-            if (!carina_ext::visit_reads(out_fa, [&](std::string&& s, std::string&&) {
-                    contigs.push_back({"ctg_" + std::to_string(contigs.size() + 1), std::move(s)});
-                    return true;
-                })) return 2;
-            const auto sets = split_alleles(contigs);
-            if (!out_hap1.empty() && !carina::v10::write_fasta_records(out_hap1, sets[0])) return 2;
-            if (!out_hap2.empty() && !carina::v10::write_fasta_records(out_hap2, sets[1])) return 2;
+            if (!read_contigs(out_fa, contigs) || !write_short_haplotypes(contigs, out_hap1, out_hap2)) return 2;
         }
         return rc;
     }
@@ -297,6 +346,7 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     // Branch 2: Long Reads of Any Kind, With or Without Short Ones, on Disk
     // -------------------------------------------------------------------------
+    const std::vector<std::string> first_mates = read_paths; // the last one, if there is a file of second mates
     if (!fq2.empty()) read_paths.push_back(fq2);
     {
         bool created_tmp = false;
@@ -347,9 +397,45 @@ int main(int argc, char** argv) {
             cleanup_tmp();
             return 2;
         }
+        // A few long reads among many short ones do not make a genome: one of 605 bases is enough to be here. Where the contigs of the
+        // long reads do not hold most of the short ones, these are assembled as well, by themselves, and whichever contigs hold more of
+        // all the reads are the result. Nothing: the contigs of the long reads are; otherwise the exit code.
+        auto short_reads_instead = [&](const std::vector<carina::v10::ContigRecord>& contigs) -> std::optional<int> {
+            if (short_store.empty()) return {};
+            const HeldWords by_long(contigs, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
+            const HeldWords::Count held = by_long.of(short_store, n_threads);
+            if (2 * held.held >= held.all) return {};
+            const std::string fa = tmp_dir + "/short.fa", gfa = out_gfa.empty() ? "" : tmp_dir + "/short.gfa", stats = out_stats.empty() ? "" : tmp_dir + "/short.json";
+            struct Scratch {
+                std::array<std::string, 3> files;
+                ~Scratch() { std::error_code ec; for (const auto& f : files) if (!f.empty()) std::filesystem::remove(f, ec); }
+            } const scratch{{fa, gfa, stats}};
+            std::vector<carina::v10::ContigRecord> others;
+            if (carina_short::assemble_short_part(first_mates, fq2, carina_ext::kLongRead, fa, gfa, stats, n_threads) != 0 || !read_contigs(fa, others)) return 2;
+            const HeldWords by_short(others, [](const auto& c) -> const std::string& { return c.seq; }, n_threads);
+            if (by_short.of(short_store, n_threads).held + by_short.of(raw_store, n_threads).held <= held.held + by_long.of(raw_store, n_threads).held) return {};
+            const char* const needs_long = has_raw_parents || !hap1_yak.empty() ? "parental data" : has_ul_hic ? "--ul, --h1 and --h2" : !out_primary.empty() ? "--primary" : !out_joins.empty() ? "--unphased-joins" : nullptr;
+            if (needs_long) {
+                std::cerr << (contigs.empty() ? "[ERROR]" : "[WARNING]") << " The long reads (>= " << carina_ext::kLongRead << " bp) are too few to assemble what the short reads show, and "
+                          << needs_long << " cannot be used with short reads alone.\n";
+                if (contigs.empty()) return 2;
+                return {};
+            }
+            std::cerr << "[CARINA-EXT] The long reads are too few to assemble what the short reads show: these are assembled by themselves.\n";
+            for (const auto& [from, to] : {std::pair(fa, out_fa), std::pair(gfa, out_gfa), std::pair(stats, out_stats)}) {
+                if (to.empty()) continue;
+                std::ifstream in(from, std::ios::binary);
+                std::ofstream out(to, std::ios::binary);
+                if (in.peek() != std::ifstream::traits_type::eof()) out << in.rdbuf();
+                out.flush();
+                if (!in || !out) { std::cerr << "[ERROR] Failed writing " << to << "\n"; return 2; }
+            }
+            return write_short_haplotypes(others, out_hap1, out_hap2) ? 0 : 2;
+        };
         // Nothing to assemble: no read has as many runs of equal bases as an overlap needs.
         if (std::none_of(raw_store.meta.begin(), raw_store.meta.end(), [](const auto& r) { return r.rle_len >= 250; })) {
-            const bool written = write_nothing();
+            const auto instead = short_reads_instead({});
+            const bool written = instead ? *instead == 0 : write_nothing();
             raw_store.close_mapping();
             short_store.close_mapping();
             cleanup_tmp();
@@ -392,13 +478,26 @@ int main(int argc, char** argv) {
             std::cerr << "[CARINA-TRIO] Labeled reads in " << elapsed() << "s: hap1=" << n_h1
                       << " hap2=" << n_h2 << " hom/ambig=" << (Nr - n_h1 - n_h2) << "\n";
             // Markers that hardly any read has are from somebody else.
-            const bool no_father = trio.n_hap1_kmers >= 1000 && n_h1 * 200 < Nr, no_mother = trio.n_hap2_kmers >= 1000 && n_h2 * 200 < Nr;
-            if (has_raw_parents && (no_father || no_mother)) {
-                std::cerr << "[ERROR] Hardly any read has what is particular to the " << (no_father ? "paternal" : "maternal") << " reads; is this the right sample?\n";
-                raw_store.close_mapping();
-                short_store.close_mapping();
-                cleanup_tmp();
-                return 2;
+            // Or the child has nothing that only this parent has: it is inbred, both parents share the stretch it has from them, or
+            // it is a son's X chromosome. Then what the child shows is in this parent all the same, as in the other one.
+            const bool unmarked[2] = {trio.n_hap1_kmers >= 1000 && n_h1 * 200 < Nr, trio.n_hap2_kmers >= 1000 && n_h2 * 200 < Nr};
+            for (size_t h = 0; has_raw_parents && h < 2; ++h) {
+                if (!unmarked[h] || (h == 0 ? paternal_fq : maternal_fq).empty()) continue;
+                const char* const parent = h == 0 ? "paternal" : "maternal";
+                if (!trio.may_be_parent(h, raw_store, n_threads)) {
+                    std::cerr << "[ERROR] Hardly any read has what is particular to the " << parent << " reads, and most of what the reads show is not in these; is this the right sample?\n";
+                    raw_store.close_mapping();
+                    short_store.close_mapping();
+                    cleanup_tmp();
+                    return 2;
+                }
+                std::cerr << "[WARNING] Hardly any read has what is particular to the " << parent << " reads, but these have what the reads show: "
+                             "no haplotype can be told by this parent (homozygous or identical by descent, or a son's X chromosome).\n";
+            }
+            trio.seen_in = {};
+            if (has_raw_parents && unmarked[0] && unmarked[1]) { // the parents tell nothing: as without them
+                trio = {};
+                for (auto& m : raw_store.meta) m.trio_hap = 0;
             }
         }
 
@@ -653,7 +752,6 @@ int main(int argc, char** argv) {
                 &contig_hap, lay_ptr, &ovl_res, 0ULL, &contig_flipped,
                 {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true}
             );
-            short_store.close_mapping();
             std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
             for (auto& p : joins) {
                 const int kt = (p.contig < contig_flipped.size()) ? (int)contig_flipped[p.contig] : -1;
@@ -690,7 +788,13 @@ int main(int argc, char** argv) {
             if (!out_hap1.empty() || infer_owners) materialize(h1_refs, asm_out.hap1_contigs);
             if (!out_hap2.empty() || infer_owners) materialize(h2_refs, asm_out.hap2_contigs);
         }
+        const auto instead = short_reads_instead(asm_out.all_contigs);
         raw_store.close_mapping();
+        short_store.close_mapping();
+        if (instead) {
+            cleanup_tmp();
+            return *instead;
+        }
         uint64_t hic_contact_edges_stat = !phase_ev.hic_contacts.empty() ? (uint64_t)phase_ev.hic_contacts.size() : phase_ev.n_hic_contact_edges_raw;
         if (!h1_paths.empty() || infer_owners) {
             if (infer_owners || !pre_hook_ran) {

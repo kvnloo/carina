@@ -249,21 +249,53 @@ inline ReadConsensusStats settle_once(
     int n_threads,
     std::vector<uint32_t>& readers,
     std::vector<ContigRange>& open,
-    double& unconfirmed // share of the words of the contigs: found in the first pass
+    double& unconfirmed, // share of the words of the contigs: found in the first pass
+    std::vector<carina::RLESeq>* cached_rle = nullptr,
+    std::vector<uint8_t>* dirty_ctg = nullptr,
+    std::vector<std::vector<detail::UnconfirmedPlace>>* cached_places = nullptr
 ) {
     using namespace detail;
     ReadConsensusStats st;
     const size_t C = contigs.size();
-    std::vector<carina::RLESeq> rle(C);
+    std::vector<carina::RLESeq> local_rle;
+    std::vector<carina::RLESeq>& rle = cached_rle ? *cached_rle : local_rle;
+    if (rle.size() != C) rle.resize(C);
     uint64_t total = 0;
     #pragma omp parallel for num_threads(n_threads) reduction(+:total) schedule(dynamic, 4)
-    for (size_t c = 0; c < C; ++c) { rle[c] = carina::rle_encode(contigs[c].seq); total += rle[c].bases.size(); }
+    for (size_t c = 0; c < C; ++c) {
+        if (!dirty_ctg || (*dirty_ctg)[c]) rle[c] = carina::rle_encode(contigs[c].seq);
+        total += rle[c].bases.size();
+    }
     const HpcSeedParams sp = calibrate_hpc_seed(total * 20ULL, eps_hpc, 31);
     // Every window of W + K tokens holds a seed; a piece of contig is anchored by two.
     st.anchored = 2 * (sp.W + sp.K);
     double share = 0.0;
-    std::vector<UnconfirmedPlace> places = find_unconfirmed_places(contigs, support, st.anchored, n_threads, share);
-    if (open.empty()) unconfirmed = share;
+    std::vector<UnconfirmedPlace> places;
+    if (open.empty() || !cached_places || cached_places->size() != C || !dirty_ctg) {
+        places = find_unconfirmed_places(contigs, support, st.anchored, n_threads, share);
+        if (open.empty()) unconfirmed = share;
+        if (cached_places) {
+            cached_places->assign(C, {});
+            for (const auto& up : places) (*cached_places)[up.cid].push_back(up);
+        }
+    } else {
+        std::vector<ContigT> sub_ctgs;
+        std::vector<uint32_t> sub_map;
+        for (uint32_t c = 0; c < (uint32_t)C; ++c) {
+            if ((*dirty_ctg)[c]) { sub_ctgs.push_back(contigs[c]); sub_map.push_back(c); }
+        }
+        if (!sub_ctgs.empty()) {
+            double sub_share = 0.0;
+            auto sub_pl = find_unconfirmed_places(sub_ctgs, support, st.anchored, n_threads, sub_share);
+            for (uint32_t c : sub_map) (*cached_places)[c].clear();
+            for (auto& up : sub_pl) { up.cid = sub_map[up.cid]; (*cached_places)[up.cid].push_back(up); }
+        }
+        for (size_t c = 0; c < C; ++c) {
+            const auto& cp = (*cached_places)[c];
+            places.insert(places.end(), cp.begin(), cp.end());
+        }
+    }
+    if (dirty_ctg) std::fill(dirty_ctg->begin(), dirty_ctg->end(), 0u);
     if (!open.empty()) {
         std::erase_if(places, [&](const UnconfirmedPlace& p) {
             const auto it = std::partition_point(open.begin(), open.end(), [&](const ContigRange& r) { return std::tie(r.cid, r.end) < std::tie(p.cid, p.raw_beg); });
@@ -276,10 +308,12 @@ inline ReadConsensusStats settle_once(
     std::vector<uint32_t> first(C + 1, 0u); // places of contig c: [first[c], first[c + 1])
     for (const auto& p : places) ++first[p.cid + 1];
     for (size_t c = 0; c < C; ++c) first[c + 1] += first[c];
+    std::vector<uint8_t> ctg_has_place(C, 0u);
+    for (size_t c = 0; c < C; ++c) if (first[c] < first[c + 1]) ctg_has_place[c] = 1u;
     HpcIndex idx;
     idx.build_from_contigs(rle, sp.K, sp.W, n_threads);
 
-    const carina_ext::ReadWindows pages(raw_store, 64, &readers);
+    const carina_ext::ReadWindows pages(raw_store, 64, (readers.size() == raw_store.size()) ? nullptr : &readers);
     struct Near { uint32_t rid, beg, end; }; // a read and the places [beg, end) under one of its placements
     std::vector<std::vector<Near>> tl_near((size_t)std::max(1, n_threads));
     std::vector<std::vector<ObservedSegment>> tl_seen((size_t)std::max(1, n_threads));
@@ -312,15 +346,21 @@ inline ReadConsensusStats settle_once(
             const int L = (int)fwd.bases.size();
             idx.extract_minimizers(fwd.bases, mins);
             hits.clear();
-            for (const auto& m : mins) {
+            uint32_t rel_seed_hits = 0;
+            for (size_t mi = 0; mi < mins.size(); ++mi) {
+                if (mi + 12u < mins.size()) idx.prefetch_span(mins[mi + 12u].hash);
+                const auto& m = mins[mi];
                 const auto* ke = idx.find_span(m.key, m.hash);
                 if (!ke) continue;
                 for (uint32_t j = 0; j < ke->len; ++j) {
                     const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
+                    const uint32_t cid_h = HpcIndex::unpack_rid(val);
+                    rel_seed_hits += ctg_has_place[cid_h];
                     const uint8_t rc = (m.ori != HpcIndex::unpack_ori(val)) ? 1u : 0u;
-                    hits.push_back(WeightedHit::make(HpcIndex::unpack_rid(val), rc, (int32_t)HpcIndex::unpack_pos(val), rc ? (L - (int32_t)m.pos - sp.K) : (int32_t)m.pos, ke->raw_occ));
+                    hits.push_back(WeightedHit::make(cid_h, rc, (int32_t)HpcIndex::unpack_pos(val), rc ? (L - (int32_t)m.pos - sp.K) : (int32_t)m.pos, ke->raw_occ));
                 }
             }
+            if (rel_seed_hits < 3u) continue;
             hits.sort();
             // Colinear groups of seeds; two groups on either side of an unconfirmed place are one placement.
             cand.clear();
@@ -454,7 +494,7 @@ inline ReadConsensusStats settle_once(
     // All placements are complete. Scoring distinct observations only needs
     // the segments themselves, not the read pages, seed index or run arrays.
     idx.clear();
-    rle.clear();
+    if (!cached_rle) rle.clear();
     raw_store.release_page_cache();
     std::vector<ObservedSegment> seen;
     for (auto& v : tl_seen) { std::move(v.begin(), v.end(), std::back_inserter(seen)); v.clear(); }
@@ -640,6 +680,7 @@ inline ReadConsensusStats settle_once(
         if (from == 0) continue;
         s.append(contigs[c].seq, from, std::string::npos);
         contigs[c].seq.swap(s);
+        if (dirty_ctg) (*dirty_ctg)[c] = 1u;
     }
     return st;
 }
@@ -666,8 +707,12 @@ inline int32_t settle_on_likeliest_reads(
         std::vector<uint32_t> readers(raw_store.size());
         std::iota(readers.begin(), readers.end(), 0u);
         std::vector<ContigRange> open = std::move(seed_open);
+        std::vector<carina::RLESeq> cached_rle(contigs.size());
+        std::vector<uint8_t> dirty_ctg(contigs.size(), 1u);
+        std::vector<std::vector<detail::UnconfirmedPlace>> cached_places;
         for (size_t last = SIZE_MAX; ; ) { // for as long as fewer and fewer places change
-            const auto s = settle_once(contigs, raw_store, contig_hap, support, eps_hpc, n_threads, readers, open, unconfirmed);
+            const auto s = settle_once(contigs, raw_store, contig_hap, support, eps_hpc, n_threads, readers, open, unconfirmed,
+                                       &cached_rle, &dirty_ctg, &cached_places);
             if (++passes == 1) { n_places = s.n_places; n_spanned = s.n_spanned; anchored = s.anchored; }
             n_changed += s.n_changed;
             bases += s.bases_changed;

@@ -149,8 +149,15 @@ public:
     HitAxes() { clear(); }
     void clear() {
         points.clear(); axes.clear();
-        if (tab.empty()) resize(256); // working buffer only, doubles with occupancy
-        else std::fill(tab.begin(), tab.end(), 0);
+        if (tab.size() > 65536u) {
+            std::vector<Point>().swap(points);
+            std::vector<Axis>().swap(axes);
+            resize(256);
+        } else if (tab.empty()) {
+            resize(256); // working buffer only, doubles with occupancy
+        } else {
+            std::fill(tab.begin(), tab.end(), 0);
+        }
     }
     bool empty() const noexcept { return axes.empty(); }
     size_t size() const noexcept { return axes.size(); }
@@ -1775,7 +1782,7 @@ static inline EcStats run_hap_ec(
             return st;
         }
 
-        constexpr uint32_t kBatchReads = 32768u; // deterministic bounded-RAM output batch
+        constexpr uint32_t kBatchReads = 16384u; // deterministic bounded-RAM output batch
         uint64_t round_skipped = 0;
         for (Look& l : looks) if (l.due) l.changed = 0;
 
@@ -2517,6 +2524,7 @@ static inline EcStats run_hap_ec(
         first = std::move(next_first);
 
         idx.clear();
+        carina::trim_heap();
         if (!next_store.finalize_and_mmap(false)) {
             std::cerr << "[ERROR] Failed finalizing EC next_store\n";
             st.ok = false;

@@ -45,7 +45,14 @@ public:
         // So many reads lie over a base and the gap behind it.
         void see(uint32_t around, double reads) { bases[around] += whole(reads); gaps[around & (kGaps - 1u)] += whole(reads); }
     };
-    struct Scratch { std::vector<double> before, in_gap, after_gap, rest_before, rest_in_gap, rest_after; std::vector<uint32_t> base, gap; };
+    struct Scratch {
+        std::vector<double> before, in_gap, after_gap, rest_before, rest_in_gap, rest_after;
+        std::vector<double> row_b0, row_b1, row_ig, row_ag;
+        std::vector<uint32_t> base, gap;
+        std::vector<uint8_t> scode;
+    };
+
+    ReadErrors() { refresh_derived(); }
 
     static uint32_t extend(uint32_t around, char next) { return ((around << 2) | carina::base2code(next)) & (kBases - 1u); }
 
@@ -56,45 +63,121 @@ public:
         const Band b(n, s.size());
         const double least = std::max(1e-290, std::exp(stray - 40.0)); // less than that adds nothing
         contexts(t, at, n, w);
+        const size_t m = s.size();
+        w.scode.resize(m);
+        for (size_t j = 0; j < m; ++j) w.scode[j] = (uint8_t)code(s[j]);
+        const uint8_t* __restrict sc = w.scode.data();
+        const double one_minus_longer = 1.0 - longer_;
+
+        if (!counts) {
+            // L1-resident 2-row ping-pong forward pass (zero O(n * width) memset, 100% IEEE-754 bit-exact!).
+            const size_t need = m + 3u;
+            if (w.row_b0.size() < need) {
+                w.row_b0.resize(need); w.row_b1.resize(need);
+                w.row_ig.resize(need); w.row_ag.resize(need);
+            }
+            double* __restrict bcur = w.row_b0.data() + 1;
+            double* __restrict bnxt = w.row_b1.data() + 1;
+            double* __restrict ig   = w.row_ig.data() + 1;
+            double* __restrict ag   = w.row_ag.data() + 1;
+            const size_t f0 = b.first(0), l0 = b.last(0);
+            for (size_t j = f0; j <= l0; ++j) bcur[j] = 0.0;
+            bcur[0] = 1.0;
+
+            for (size_t i = 0; i <= n; ++i) {
+                const uint32_t gctx = w.gap[i];
+                const Events& a = gap_[gctx];
+                const bool open = i > 0 && i < n;
+                const double next = next_gap_[gctx];
+                const double stay = stay_gap_[gctx];
+                const size_t fi = b.first(i), li = b.last(i);
+                double row_sum = 0.0;
+                if (open) {
+                    if (fi > 0) { bcur[fi - 1] = 0.0; ig[fi - 1] = 0.0; }
+                    for (size_t j = fi; j <= li; ++j) {
+                        const double ig_j = (j > 0) ? (bcur[j - 1] + ig[j - 1] * next) * a[sc[j - 1]] : 0.0;
+                        ig[j] = ig_j;
+                        const double ag_j = bcur[j] * stay + ig_j * one_minus_longer;
+                        ag[j] = ag_j;
+                        row_sum += ag_j;
+                    }
+                } else {
+                    for (size_t j = fi; j <= li; ++j) {
+                        const double ag_j = bcur[j];
+                        ag[j] = ag_j;
+                        row_sum += ag_j;
+                    }
+                }
+                if (!(row_sum > least)) return stray;
+                if (i == n) break;
+
+                if (fi > 0) ag[fi - 1] = 0.0;
+                ag[li + 1] = 0.0;
+                const uint32_t bctx = w.base[i];
+                const Events& e = base_[bctx];
+                const uint8_t own = (uint8_t)code(t[at + i]);
+                const double right = none_base_[bctx];
+                const double lost = e[kLost];
+                const size_t fn = b.first(i + 1), ln = b.last(i + 1);
+                for (size_t j = fn; j <= ln; ++j) {
+                    bnxt[j] = ag[j] * lost + (j > 0 ? ag[j - 1] * (sc[j - 1] == own ? right : e[sc[j - 1]]) : 0.0);
+                }
+                std::swap(bcur, bnxt);
+            }
+            const double all = ag[m];
+            if (!(all > least)) return stray;
+            const double odds = std::exp(stray - std::log(all));
+            return std::log(all) + std::log1p(odds);
+        }
+
         for (auto* v : {&w.before, &w.in_gap, &w.after_gap}) v->assign((n + 1) * b.width, 0.0);
         // Row i: the first i bases are read, and j bases of the read. Before the gap behind them, in it, and after it.
         w.before[b.row(0)] = 1.0;
         for (size_t i = 0; i <= n; ++i) {
-            const Events& a = gap_[w.gap[i]];
+            const uint32_t gctx = w.gap[i];
+            const Events& a = gap_[gctx];
             const bool open = i > 0 && i < n; // nothing is added where the stretch begins or ends
-            const double next = longer_ / added(a);
+            const double next = next_gap_[gctx];
+            const double stay = stay_gap_[gctx];
             const size_t row = b.row(i), below = b.row(i + 1);
             double row_sum = 0.0;
             for (size_t j = b.first(i); j <= b.last(i); ++j) {
-                if (open && j > 0) w.in_gap[row + j] = (w.before[row + j - 1] + w.in_gap[row + j - 1] * next) * a[code(s[j - 1])];
-                row_sum += w.after_gap[row + j] = open ? w.before[row + j] * (1.0 - added(a)) + w.in_gap[row + j] * (1.0 - longer_) : w.before[row + j];
+                if (open && j > 0) w.in_gap[row + j] = (w.before[row + j - 1] + w.in_gap[row + j - 1] * next) * a[sc[j - 1]];
+                row_sum += w.after_gap[row + j] = open ? w.before[row + j] * stay + w.in_gap[row + j] * one_minus_longer : w.before[row + j];
             }
             if (!(row_sum > least)) return stray;
             if (i == n) break;
-            const Events& e = base_[w.base[i]];
-            const size_t own = code(t[at + i]);
-            const double right = none(e);
-            for (size_t j = b.first(i + 1); j <= b.last(i + 1); ++j) w.before[below + j] = w.after_gap[row + j] * e[kLost] + (j > 0 ? w.after_gap[row + j - 1] * (code(s[j - 1]) == own ? right : e[code(s[j - 1])]) : 0.0);
+            const uint32_t bctx = w.base[i];
+            const Events& e = base_[bctx];
+            const uint8_t own = (uint8_t)code(t[at + i]);
+            const double right = none_base_[bctx];
+            for (size_t j = b.first(i + 1); j <= b.last(i + 1); ++j) w.before[below + j] = w.after_gap[row + j] * e[kLost] + (j > 0 ? w.after_gap[row + j - 1] * (sc[j - 1] == own ? right : e[sc[j - 1]]) : 0.0);
         }
-        const double all = w.after_gap[b.row(n) + s.size()];
+        const double all = w.after_gap[b.row(n) + m];
         if (!(all > least)) return stray;
         const double odds = std::exp(stray - std::log(all)); // that it is from elsewhere
-        if (counts) expect(t, at, n, s, b, w, all, *counts, reads / (1.0 + odds));
+        expect(t, at, n, s, b, w, all, *counts, reads / (1.0 + odds));
         return std::log(all) + std::log1p(odds);
     }
 
     // The probabilities under which these counts are most likely. A context leans on the shorter one within it as if that had been seen
     // at one more place, over which `depth` reads lie. `by_context`: or one law for all.
-    void learn(const Counts& n, double depth, bool by_context) {
-        fit(base_, n.base, n.bases, 2 * kBeside + 1, 5, depth, by_context, [](size_t e) { return e == kLost ? e : 3 - e; });
-        fit(gap_, n.gap, n.gaps, 2 * kBeside, 4, depth, by_context, [](size_t e) { return 3 - e; });
+    void learn(const Counts& n, double depth, bool by_context, bool strand_specific = false) {
+        fit(base_, n.base, n.bases, 2 * kBeside + 1, 5, depth, by_context, strand_specific, [](size_t e) { return e == kLost ? e : 3 - e; });
+        fit(gap_, n.gap, n.gaps, 2 * kBeside, 4, depth, by_context, strand_specific, [](size_t e) { return 3 - e; });
         longer_ = ((double)n.longer / Counts::kUnit + 0.25) / ((double)(n.longer + n.ended) / Counts::kUnit + 1.0);
         for (Events& a : gap_) for (double& x : a) x *= 1.0 - longer_; // the first base of a stretch
+        refresh_derived();
+    }
+    static uint32_t revcomp_context(uint32_t c, int length = 2 * kBeside + 1) { return turned(c, length); }
+    uint32_t worst_code() const {
+        uint32_t w = 0;
+        for (uint32_t c = 1; c < kBases; ++c) if (none(base_[c]) < none(base_[w])) w = c;
+        return w;
     }
     // The base that reads show wrong most often, with those beside it; and by what share of the reads.
     std::pair<std::string, double> worst() const {
-        uint32_t w = 0;
-        for (uint32_t c = 1; c < kBases; ++c) if (none(base_[c]) < none(base_[w])) w = c;
+        const uint32_t w = worst_code();
         std::string s;
         for (int i = 2 * kBeside; i >= 0; --i) s += "ACGT"[(w >> (2 * i)) & 3u];
         return {s, 1.0 - none(base_[w])};
@@ -102,7 +185,19 @@ public:
 
 private:
     std::vector<Events> base_ = std::vector<Events>(kBases, Events{0.002, 0.002, 0.002, 0.002, 0.004}), gap_ = std::vector<Events>(kGaps, Events{0.001, 0.001, 0.001, 0.001, 0.0});
+    std::vector<double> none_base_ = std::vector<double>(kBases, 0.0);
+    std::vector<double> next_gap_ = std::vector<double>(kGaps, 0.0);
+    std::vector<double> stay_gap_ = std::vector<double>(kGaps, 0.0);
     double longer_ = 0.25;
+
+    void refresh_derived() {
+        for (uint32_t c = 0; c < kBases; ++c) none_base_[c] = none(base_[c]);
+        for (uint32_t g = 0; g < kGaps; ++g) {
+            const double add_g = added(gap_[g]);
+            next_gap_[g] = (add_g > 0.0) ? (longer_ / add_g) : 0.0;
+            stay_gap_[g] = 1.0 - add_g;
+        }
+    }
 
     static size_t code(char c) { return (size_t)carina::base2code(c); }
     static double none(const Events& e) { return 1.0 - e[0] - e[1] - e[2] - e[3] - e[kLost]; }
@@ -179,7 +274,7 @@ private:
 
     // From the shortest context, the base alone or the gap, to the whole one.
     template <class Turned>
-    static void fit(std::vector<Events>& rate, const std::vector<std::array<int64_t, 5>>& events, const std::vector<int64_t>& chances, int length, size_t kinds, double depth, bool by_context, const Turned& other) {
+    static void fit(std::vector<Events>& rate, const std::vector<std::array<int64_t, 5>>& events, const std::vector<int64_t>& chances, int length, size_t kinds, double depth, bool by_context, bool strand_specific, const Turned& other) {
         const auto all = (uint32_t)rate.size();
         std::vector<Events> shorter{Events{}}, n, now;
         std::vector<double> seen;
@@ -188,10 +283,13 @@ private:
             n.assign(size, Events{});
             seen.assign(size, 0.0);
             for (uint32_t c = 0; c < all; ++c) {
-                const uint32_t x = (c >> shift) & (size - 1u), y = turned(x, width); // seen from either strand
+                const uint32_t x = (c >> shift) & (size - 1u), y = turned(x, width);
                 seen[x] += (double)chances[c] / Counts::kUnit;
-                seen[y] += (double)chances[c] / Counts::kUnit;
-                for (size_t e = 0; e < kinds; ++e) { n[x][e] += (double)events[c][e] / Counts::kUnit; n[y][other(e)] += (double)events[c][e] / Counts::kUnit; }
+                if (!strand_specific) seen[y] += (double)chances[c] / Counts::kUnit;
+                for (size_t e = 0; e < kinds; ++e) {
+                    n[x][e] += (double)events[c][e] / Counts::kUnit;
+                    if (!strand_specific) n[y][other(e)] += (double)events[c][e] / Counts::kUnit;
+                }
             }
             now.assign(size, Events{});
             for (uint32_t x = 0; x < size; ++x) {

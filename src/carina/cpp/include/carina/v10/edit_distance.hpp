@@ -11,16 +11,24 @@
 
 namespace carina::v10::detail {
 
-// Levenshtein distance. Furthest-reaching diagonals need O(n + d^2) steps, columns of 64 cells at a time O(n m / 64)
-// whatever the distance is. The first way is given up once it has cost as much as the second one would.
+// Levenshtein distance. Furthest-reaching diagonals need O(n + d^2) steps, banded 64-bit rows O(n * band / 64),
+// and unbanded columns O(n m / 64) whatever the distance is. Shared prefixes and suffixes do not alter distance.
 class EditDistance {
 public:
     int operator()(std::string_view a, std::string_view b) {
+        trim_ends(a, b);
+        if (a.size() > b.size()) std::swap(a, b);
         const int64_t n = (int64_t)a.size(), m = (int64_t)b.size();
+        if (n == 0) return (int)m;
         const int64_t columns = (n + 63) / 64 * m;
-        const int64_t diff = std::abs(n - m);
-        if (diff * diff <= columns) {
-            const int d = by_diagonals(a, b, columns);
+        const int64_t diff = m - n;
+        const int64_t diag_budget = std::min<int64_t>(columns, 65536);
+        if (diff * diff <= diag_budget) {
+            const int d = by_diagonals(a, b, diag_budget);
+            if (d >= 0) return d;
+        }
+        if ((n + 63) / 64 >= 12) {
+            const int d = by_doubling_band(a, b);
             if (d >= 0) return d;
         }
         return by_columns(a, b);
@@ -35,7 +43,7 @@ public:
             if (c != 'A' && c != 'C' && c != 'G' && c != 'T' && c != 'N') { prep_dna_ = false; break; }
         }
         if (n == 0) return;
-        const size_t alpha = prep_dna_ ? 5 : 256;
+        const size_t alpha = prep_dna_ ? 6 : 256; // slot 5 = all-zeros for characters outside ACGTN
         prep_same_.assign(alpha * W, 0ULL);
         if (prep_dna_) {
             for (size_t i = 0; i < n; ++i) prep_same_[dna5(a[i]) * W + (i >> 6)] |= 1ULL << (i & 63);
@@ -45,31 +53,53 @@ public:
     }
 
     int against_prepared(std::string_view b) {
-        const int64_t n = (int64_t)prep_a_.size(), m = (int64_t)b.size();
-        if (n == 0) return (int)m;
-        if (m == 0) return (int)n;
-        const int64_t columns = (int64_t)prep_W_ * m;
-        const int64_t diff = std::abs(n - m);
-        if (diff * diff <= columns / 2) {
-            const int d = by_diagonals(prep_a_, b, columns / 2);
+        if (prep_a_.empty()) return (int)b.size();
+        if (b.empty()) return (int)prep_a_.size();
+        // Exact prefix + suffix trim before diagonal / banded checks; keep 64-base word boundary for prep_same_ fallback.
+        std::string_view a_sub = prep_a_, b_sub = b;
+        const size_t pre = (size_t)slide(a_sub, b_sub, 0, 0);
+        const size_t suf = slide_back(a_sub.substr(pre), b_sub.substr(pre));
+        std::string_view a_trim = a_sub.substr(pre, a_sub.size() - pre - suf);
+        std::string_view b_trim = b_sub.substr(pre, b_sub.size() - pre - suf);
+        if (a_trim.empty()) return (int)b_trim.size();
+        if (b_trim.empty()) return (int)a_trim.size();
+
+        const int64_t nt = (int64_t)a_trim.size(), mt = (int64_t)b_trim.size();
+        const int64_t cols_t = ((std::min(nt, mt) + 63) / 64) * std::max(nt, mt);
+        const int64_t diff_t = std::abs(nt - mt);
+        const int64_t diag_budget = std::min<int64_t>(cols_t / 2, 65536);
+        if (diff_t * diff_t <= diag_budget) {
+            const int d = by_diagonals(a_trim, b_trim, diag_budget);
             if (d >= 0) return d;
         }
-        return by_columns_with(prep_a_.size(), prep_W_, prep_same_, prep_dna_, b);
+        // Word-aligned sub-range [w0 .. W_end) reuses prep_same_ directly with zero bit shifts and zero bsame_ rebuild!
+        const size_t w0 = pre / 64u;
+        const size_t skip = w0 * 64u;
+        const size_t a_len = prep_a_.size() - skip - suf;
+        const std::string_view b_word = b.substr(skip, b.size() - skip - suf);
+        if (a_len == 0) return (int)b_word.size();
+        if (b_word.empty()) return (int)a_len;
+        const size_t words = (a_len + 63u) / 64u;
+        if (prep_dna_ && words >= 10u) {
+            const int d = by_doubling_band_prepared(b_word, (int64_t)a_len, prep_same_.data() + w0, prep_W_);
+            if (d >= 0) return d;
+        }
+        return by_columns_with(a_len, words, prep_same_.data() + w0, prep_W_, prep_dna_, b_word);
     }
 
     // -1 if the distance is not found within `steps` diagonals.
     int by_diagonals(std::string_view a, std::string_view b, int64_t steps) {
         const int n = (int)a.size(), m = (int)b.size();
-        reach_.assign((size_t)(n + m + 3), -2); // furthest position in a on the diagonal k = position in b - position in a
+        reach_.assign((size_t)(n + m + 3), -2);
         int* const at = reach_.data() + n + 1;
         for (int e = 0; ; ++e) {
             const int lo = std::max(-e, -n), hi = std::min(e, m);
             steps -= hi - lo + 1;
             if (steps < 0 && e > 0) return -1;
-            int left = -2; // the diagonal before, one edit ago
+            int left = -2;
             for (int k = lo; k <= hi; ++k) {
                 const int was = at[k];
-                int i = e == 0 ? 0 : std::max({left, was + 1, at[k + 1] + 1}); // one more base of b, a substitution, one more base of a
+                int i = e == 0 ? 0 : std::max({left, was + 1, at[k + 1] + 1});
                 left = was;
                 i = std::min({i, n, m - k});
                 if (i < 0 || i + k < 0) { at[k] = -2; continue; }
@@ -84,6 +114,7 @@ public:
     int by_columns(std::string_view a, std::string_view b) {
         const size_t n = a.size(), W = (n + 63) / 64;
         if (n == 0) return (int)b.size();
+        if (b.empty()) return (int)n;
         bool dna = true;
         for (const char c : a) {
             if (c != 'A' && c != 'C' && c != 'G' && c != 'T' && c != 'N') { dna = false; break; }
@@ -95,7 +126,7 @@ public:
             same_.assign(256 * W, 0ULL);
             for (size_t i = 0; i < n; ++i) same_[(size_t)(uint8_t)a[i] * W + (i >> 6)] |= 1ULL << (i & 63);
         }
-        return by_columns_with(n, W, same_, dna, b);
+        return by_columns_with(n, W, same_.data(), W, dna, b);
     }
 
 private:
@@ -110,19 +141,191 @@ private:
         }
     }
 
-    int by_columns_with(size_t n, size_t W, const std::vector<uint64_t>& tbl, bool dna, std::string_view b) {
+    static inline size_t slide_back(std::string_view a, std::string_view b) noexcept {
+        size_t na = a.size(), nb = b.size(), k = 0;
+        const size_t lim = std::min(na, nb);
+        while (k + 8 <= lim) {
+            uint64_t x, y;
+            std::memcpy(&x, a.data() + na - k - 8, 8);
+            std::memcpy(&y, b.data() + nb - k - 8, 8);
+            if (x != y) {
+                if constexpr (std::endian::native == std::endian::little) {
+                    return k + (size_t)(std::countl_zero(x ^ y) >> 3);
+                } else {
+                    return k + (size_t)(std::countr_zero(x ^ y) >> 3);
+                }
+            }
+            k += 8;
+        }
+        while (k < lim && a[na - 1 - k] == b[nb - 1 - k]) ++k;
+        return k;
+    }
+
+    static inline void trim_ends(std::string_view& a, std::string_view& b) noexcept {
+        const size_t pre = (size_t)slide(a, b, 0, 0);
+        a.remove_prefix(pre);
+        b.remove_prefix(pre);
+        const size_t suf = slide_back(a, b);
+        a.remove_suffix(suf);
+        b.remove_suffix(suf);
+    }
+
+    // Exact Ukkonen doubling-band 64-bit horizontal-difference Myers (n <= m).
+    // Returns exact Levenshtein distance when distance <= m/3, else -1 to trigger unbanded by_columns.
+    int by_doubling_band(std::string_view a, std::string_view b) {
+        const int64_t n = (int64_t)a.size(), m = (int64_t)b.size();
+        const int64_t words = (m + 63) / 64;
+        bool dna = true;
+        for (const char c : b) {
+            if (c != 'A' && c != 'C' && c != 'G' && c != 'T' && c != 'N') { dna = false; break; }
+        }
+        if (dna) {
+            bsame_.assign((size_t)(6 * words), 0ULL); // slot 5 = all-zeros for letters outside ACGTN
+            for (int64_t j = 0; j < m; ++j) bsame_[dna5(b[(size_t)j]) * (size_t)words + (size_t)(j >> 6)] |= 1ULL << (j & 63);
+        } else {
+            bsame_.assign((size_t)words, 0ULL);
+            bline_.fill(0);
+            for (int64_t j = 0; j < m; ++j) {
+                auto& ln = bline_[(uint8_t)b[(size_t)j]];
+                if (ln == 0) { ln = bsame_.size(); bsame_.resize(bsame_.size() + (size_t)words, 0ULL); }
+                bsame_[ln + (size_t)(j >> 6)] |= 1ULL << (j & 63);
+            }
+        }
+        const int64_t diff = m - n; // >= 0 since n <= m
+        int64_t spare = std::max<int64_t>(64, std::min<int64_t>(256, n / 16));
+        for (; diff + 2 * spare < (n * 2) / 3; spare *= 2) {
+            const int64_t E = diff + 2 * spare;
+            const int64_t below = -spare, above = diff + spare;
+            bh_up_.assign((size_t)words, ~0ULL);
+            bh_dn_.assign((size_t)words, 0ULL);
+            // Track exact DP value D(i, lo_prev) at the left edge of the active band!
+            int64_t lo_prev = 0, d_at_lo = 0;
+            for (int64_t i = 1; i <= n; ++i) {
+                const int64_t lo = std::max<int64_t>(0, i + below - 1);
+                const int64_t hi = std::min<int64_t>(m, i + above);
+                // Advance lo_prev -> lo along row (i - 1) using horizontal deltas before overwriting bh_up_/bh_dn_!
+                while (lo_prev < lo) {
+                    const uint64_t bit = 1ULL << (lo_prev & 63);
+                    const size_t wl = (size_t)(lo_prev >> 6);
+                    d_at_lo += ((bh_up_[wl] & bit) ? 1 : 0) - ((bh_dn_[wl] & bit) ? 1 : 0);
+                    ++lo_prev;
+                }
+                const uint64_t* const same = dna
+                    ? (bsame_.data() + std::min<size_t>(5u, dna5(a[(size_t)i - 1])) * (size_t)words)
+                    : (bsame_.data() + bline_[(uint8_t)a[(size_t)i - 1]]);
+                uint64_t up_in = 1ULL, down_in = 0ULL;
+                const int64_t w_beg = lo / 64;
+                for (int64_t w = w_beg; w * 64 < hi; ++w) {
+                    const uint64_t in = (w == w_beg ? ~0ULL << (lo % 64) : ~0ULL)
+                                      & (hi - w * 64 < 64 ? ~(~0ULL << (hi - w * 64)) : ~0ULL);
+                    const uint64_t eq = same[w] & in, hp = bh_up_[(size_t)w] & in, hn = bh_dn_[(size_t)w] & in;
+                    const uint64_t g = eq | hn | down_in;
+                    const uint64_t z = g | (((g & hp) + hp) ^ hp), vn = z & hp, vp = hn | ~(z | hp);
+                    const uint64_t left_n = (vn << 1) | down_in, left_p = (vp << 1) | up_in;
+                    if (w == w_beg) {
+                        const uint64_t lbit = 1ULL << (lo & 63);
+                        d_at_lo += ((left_p & lbit) ? 1 : 0) - ((left_n & lbit) ? 1 : 0);
+                    }
+                    bh_up_[(size_t)w] = left_n | ~(z | left_p) | ~in;
+                    bh_dn_[(size_t)w] = z & left_p & in;
+                    up_in = vp >> 63;
+                    down_in = vn >> 63;
+                }
+            }
+            // Sum horizontal deltas from lo_prev to m along row n!
+            int64_t d = d_at_lo;
+            for (int64_t j = lo_prev; j < m; ) {
+                if ((j & 63) == 0 && j + 64 <= m) {
+                    const size_t w = (size_t)(j >> 6);
+                    d += std::popcount(bh_up_[w]) - std::popcount(bh_dn_[w]);
+                    j += 64;
+                } else {
+                    const size_t w = (size_t)(j >> 6);
+                    const uint64_t mask = (~0ULL << (j & 63)) & (m - (w * 64) < 64 ? ~(~0ULL << (m - w * 64)) : ~0ULL);
+                    d += std::popcount(bh_up_[w] & mask) - std::popcount(bh_dn_[w] & mask);
+                    j = std::min<int64_t>(m, (int64_t)(w + 1) * 64);
+                }
+            }
+            if (d <= E) return (int)d;
+        }
+        return -1;
+    }
+
+    // Zero-rebuild Ukkonen doubling-band 64-bit horizontal-difference Myers against precomputed `prep_same_`
+    // (handles both m >= n and m < n via exact triangle-inequality band [min(0, m-n)-spare .. max(0, m-n)+spare]).
+    int by_doubling_band_prepared(std::string_view a, int64_t m, const uint64_t* tbl, size_t tbl_stride) {
+        const int64_t n = (int64_t)a.size();
+        const int64_t words = (m + 63) / 64;
+        const int64_t sdiff = m - n, adiff = std::abs(sdiff);
+        const int64_t min_len = std::min(n, m);
+        int64_t spare = std::max<int64_t>(64, std::min<int64_t>(256, min_len / 16));
+        for (; adiff + 2 * spare < (min_len * 2) / 3; spare *= 2) {
+            const int64_t E = adiff + 2 * spare;
+            const int64_t below = std::min<int64_t>(0, sdiff) - spare;
+            const int64_t above = std::max<int64_t>(0, sdiff) + spare;
+            bh_up_.assign((size_t)words, ~0ULL);
+            bh_dn_.assign((size_t)words, 0ULL);
+            int64_t lo_prev = 0, d_at_lo = 0;
+            for (int64_t i = 1; i <= n; ++i) {
+                const int64_t lo = std::max<int64_t>(0, i + below - 1);
+                const int64_t hi = std::min<int64_t>(m, i + above);
+                while (lo_prev < lo) {
+                    const uint64_t bit = 1ULL << (lo_prev & 63);
+                    const size_t wl = (size_t)(lo_prev >> 6);
+                    d_at_lo += ((bh_up_[wl] & bit) ? 1 : 0) - ((bh_dn_[wl] & bit) ? 1 : 0);
+                    ++lo_prev;
+                }
+                const uint64_t* const same = tbl + std::min<size_t>(5u, dna5(a[(size_t)i - 1])) * tbl_stride;
+                uint64_t up_in = 1ULL, down_in = 0ULL;
+                const int64_t w_beg = lo / 64;
+                for (int64_t w = w_beg; w * 64 < hi; ++w) {
+                    const uint64_t in = (w == w_beg ? ~0ULL << (lo % 64) : ~0ULL)
+                                      & (hi - w * 64 < 64 ? ~(~0ULL << (hi - w * 64)) : ~0ULL);
+                    const uint64_t eq = same[w] & in, hp = bh_up_[(size_t)w] & in, hn = bh_dn_[(size_t)w] & in;
+                    const uint64_t g = eq | hn | down_in;
+                    const uint64_t z = g | (((g & hp) + hp) ^ hp), vn = z & hp, vp = hn | ~(z | hp);
+                    const uint64_t left_n = (vn << 1) | down_in, left_p = (vp << 1) | up_in;
+                    if (w == w_beg) {
+                        const uint64_t lbit = 1ULL << (lo & 63);
+                        d_at_lo += ((left_p & lbit) ? 1 : 0) - ((left_n & lbit) ? 1 : 0);
+                    }
+                    bh_up_[(size_t)w] = left_n | ~(z | left_p) | ~in;
+                    bh_dn_[(size_t)w] = z & left_p & in;
+                    up_in = vp >> 63;
+                    down_in = vn >> 63;
+                }
+            }
+            int64_t d = d_at_lo;
+            for (int64_t j = lo_prev; j < m; ) {
+                if ((j & 63) == 0 && j + 64 <= m) {
+                    const size_t w = (size_t)(j >> 6);
+                    d += std::popcount(bh_up_[w]) - std::popcount(bh_dn_[w]);
+                    j += 64;
+                } else {
+                    const size_t w = (size_t)(j >> 6);
+                    const uint64_t mask = (~0ULL << (j & 63)) & (m - (w * 64) < 64 ? ~(~0ULL << (m - w * 64)) : ~0ULL);
+                    d += std::popcount(bh_up_[w] & mask) - std::popcount(bh_dn_[w] & mask);
+                    j = std::min<int64_t>(m, (int64_t)(w + 1) * 64);
+                }
+            }
+            if (d <= E) return (int)d;
+        }
+        return -1;
+    }
+
+    int by_columns_with(size_t n, size_t W, const uint64_t* tbl, size_t tbl_stride, bool dna, std::string_view b) {
         up_.assign(W, ~0ULL);
         down_.assign(W, 0ULL);
-        zero_.assign(W, 0ULL);
+        if (zero_.size() < W) zero_.assign(W, 0ULL);
         const uint64_t last = 1ULL << ((n - 1) & 63);
         int d = (int)n;
         for (const char c : b) {
             const uint64_t* eq;
             if (dna) {
                 const size_t id = dna5(c);
-                eq = id < 5 ? tbl.data() + id * W : zero_.data();
+                eq = id < 5 ? tbl + id * tbl_stride : zero_.data();
             } else {
-                eq = tbl.data() + (size_t)(uint8_t)c * W;
+                eq = tbl + (size_t)(uint8_t)c * tbl_stride;
             }
             uint64_t up_in = 1ULL, down_in = 0ULL;
             for (size_t w = 0; w < W; ++w) {
@@ -143,7 +346,8 @@ private:
     }
 
     std::vector<int> reach_;
-    std::vector<uint64_t> same_, prep_same_, up_, down_, zero_;
+    std::vector<uint64_t> same_, prep_same_, up_, down_, zero_, bsame_, bh_up_, bh_dn_;
+    std::array<size_t, 256> bline_{};
     std::string_view prep_a_;
     size_t prep_W_ = 0;
     bool prep_dna_ = true;

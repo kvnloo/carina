@@ -138,7 +138,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> alike_; // gaps at the same runs: the first, and how many
     std::vector<uint8_t> used_;
 
-    static uint8_t repeat_class(int32_t runs) { return runs < 8 ? 0u : (uint8_t)std::min(std::bit_width((uint32_t)runs) - 3, kRepeats - 1); }
+    static uint8_t repeat_class(int32_t runs) { return runs < 8 ? 0u : (uint8_t)std::min<int>((int)std::bit_width((uint32_t)runs) - 3, kRepeats - 1); }
 
     // Reads that lie over the runs [from, to), the read itself among them.
     int reads_over(int32_t from, int32_t to) const {

@@ -54,7 +54,7 @@ struct ContigReads {
     std::vector<uint32_t> version_off; // by read
     std::vector<Version> versions;
     double read_length = 1.0;          // of a mean read
-    double depth = 0.0, locus = 0.0;   // of one copy, and of all haplotypes of a locus
+    std::vector<LocusScale> scale;     // of every contig: the depth of one copy, and of all haplotypes of a locus
     double bar = 0.0;                  // evidence (nats) that makes a join as reliable as an ordinary overlap
 
     // The part of a read, on its contig, beside another one of so many runs that begins at `place` on it.
@@ -150,7 +150,11 @@ private:
             const double alone = best.matched - best.score + (double)std::min(s.beyond_a[0], s.beyond_b[0]) + (double)std::min(s.beyond_a[1], s.beyond_b[1]);
             double reads = 0.0; // the same whichever of the two is `a`
             for (const Meeting& m : s.places) reads += 0.5 * (c_.rows[(size_t)a][(size_t)m.i].depth + c_.rows[(size_t)b][(size_t)m.j].depth);
-            const double evidence = best.matched / c_.read_length * (c_.depth - reads / (double)s.places.size() * std::log1p(c_.depth / c_.locus));
+            double evidence = 0.0; // the mean of what either says, if they are from pieces of different depth
+            for (const int32_t c : {a, b}) {
+                const auto [one, all] = c_.scale[(size_t)c];
+                evidence += 0.5 * (best.matched / c_.read_length * (one - reads / (double)s.places.size() * std::log1p(one / all)));
+            }
             if (best.matched > alone && evidence > c_.bar) out.push_back(std::move(s));
         }
     }
@@ -372,13 +376,14 @@ private:
         size_t n = 0, start = 0;
         for (const Piece& p : walk) {
             const auto& row = c_.rows[p.contig];
+            const double locus = c_.scale[p.contig].locus;
             for (int32_t i = p.first; ; i += towards(p)) {
                 const auto& r = row[(size_t)i];
                 const int32_t held = held_[p.contig][(size_t)i];
-                const double worth = held == 0 ? 1.0 : std::min(1.0, r.depth / c_.locus * std::log1p(1.0 / (double)held) - 1.0);
+                const double worth = held == 0 ? 1.0 : std::min(1.0, r.depth / locus * std::log1p(1.0 / (double)held) - 1.0);
                 if (written_[p.contig][(size_t)i]) sum = -HUGE_VAL;
                 else if (n > 0 && !(sum > -c_.bar)) { sum = -c_.bar; start = n; }
-                sum += worth * c_.locus * (double)std::max<int64_t>(0, end_of_step(p.contig, (size_t)i) - r.beg) / c_.read_length;
+                sum += worth * locus * (double)std::max<int64_t>(0, end_of_step(p.contig, (size_t)i) - r.beg) / c_.read_length;
                 const bool to_the_end = i == p.last && &p == &walk.back();
                 if (sum - (to_the_end ? 0.0 : c_.bar) > best.gain) best = {sum - (to_the_end ? 0.0 : c_.bar), start, n};
                 ++n;
@@ -410,7 +415,7 @@ private:
                 Piece& end = to_the_right ? walk.back() : walk.front();
                 const bool forward = end.turned != to_the_right; // the direction, on its own contig, in which it leaves
                 const int32_t entered = to_the_right ? end.first : end.last;
-                const int64_t worth_a_join = std::llround(c_.bar * c_.read_length / c_.locus);
+                const int64_t worth_a_join = std::llround(c_.bar * c_.read_length / c_.scale[end.contig].locus);
                 int64_t farthest = worth_a_join;
                 const SameLocus* way = nullptr;
                 const Meeting* over = nullptr;

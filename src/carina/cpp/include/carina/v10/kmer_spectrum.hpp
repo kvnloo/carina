@@ -392,15 +392,20 @@ public:
         // n_distinct == 0 immediately attains the global minimum). Capping below mode_c / 2 keeps
         // the error valley strictly left of a diploid 1n heterozygous peak (at mode_c / 2) so the
         // inter-ploidy 1n-2n dip cannot be mistaken for the sequencing-error valley.
+        // The mode holds the most reads, not the least depth: a plasmid may be read far more often than
+        // the chromosome beside it. So the scan also ends once the distinct k-mers have risen again, from
+        // the least count so far to the lowest peak, and the valley is the one before that peak.
         const uint64_t max_valley = std::max<uint64_t>(2ULL, mode_c / 2ULL);
         uint64_t valley = 1;
         uint64_t min_h = std::numeric_limits<uint64_t>::max();
+        uint64_t since = 0; // distinct k-mers at the counts passed after the least one
         size_t hp = 0;
         for (uint64_t c = 1; c < max_valley; ++c) {
             while (hp < hist.size() && (uint64_t)hist[hp].first < c) ++hp;
             const uint64_t nd = (hp < hist.size() && (uint64_t)hist[hp].first == c) ? hist[hp].second : 0ULL;
-            if (nd < min_h) { min_h = nd; valley = c; }
-            if (nd == 0ULL) break;
+            if (nd < min_h) { min_h = nd; valley = c; since = 0; }
+            else since += nd;
+            if (nd == 0ULL || risen(min_h, since, c - valley, out.samp_uniq)) break;
         }
         uint64_t err_occ = 0;
         for (const auto& [c32, nd] : hist) {
@@ -417,6 +422,16 @@ public:
     }
 
 private:
+    // Are there more distinct k-mers at each of the `n` counts after the least one than at that one? Log-likelihood
+    // ratio of two Poisson rates against a common one, which has to exceed what naming one of all k-mers takes: fewer
+    // than one false rise is expected in the whole spectrum.
+    static bool risen(uint64_t least, uint64_t after, uint64_t n, uint64_t all) {
+        const double a = (double)least, b = (double)after, m = (double)n;
+        if (n == 0ULL || !(b > a * m)) return false;
+        const double common = (a + b) / (m + 1.0);
+        return b * std::log(b / (m * common)) + (a > 0.0 ? a * std::log(a / common) : 0.0) > std::log((double)all);
+    }
+
     void flush_() {
         if (raw_buf_.empty()) return;
         std::sort(raw_buf_.begin(), raw_buf_.end());

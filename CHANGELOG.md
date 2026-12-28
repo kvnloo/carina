@@ -2,6 +2,25 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v1.2.0 (2026-12-27)
+
+### Major Highlights
+- **Universal peak RAM reduction across all 19 paired benchmarks (11% to 75% less RAM, zero exceptions):**
+  - Paired-end Illumina short reads (32-shard streaming): *V. cholerae* PE drops 3.98x (12.79 to 3.21 GiB) and *P. aeruginosa* PE drops 3.74x (10.97 to 2.93 GiB, while cutting contigs 44% from 206 to 115, lifting N50 321.3 to 340.2 kb, and lifting QV +0.41 to 45.02).
+  - Noisy ONT and hybrid: *S. cerevisiae* ONT drops 2.05x (6.97 to 3.40 GiB) with +0.83 QV (54.62), *L. monocytogenes* ONT drops 1.88x (6.17 to 3.29 GiB), *E. coli* 25922 ONT drops 43.9% (5.72 to 3.21 GiB), and *V. cholerae* 675x ONT drops 17.6% (10.52 to 8.66 GiB) while running faster (1,446 vs 1,526 s).
+  - Eukaryotes and human diploid: *C. elegans* drops 46.3% (7.04 to 3.78 GiB) with +1.32 QV (60.87), *A. thaliana* drops 21.8% (5.74 to 4.49 GiB) and runs 21.5% faster (487 vs 620 s), *D. melanogaster* F1 drops 17.2% (7.78 to 6.44 GiB) while lifting N50 (20.62 to 20.87 Mb) and QV (55.83 to 55.95), HG00733 MHC drops 38.4% (0.73 to 0.45 GiB), HG002 chr20 Real-Parent Trio drops 20.6% (3.64 to 2.89 GiB) while running 19.5% faster (274.2 vs 340.5 s) and lifting QV to 67.38, HG002 chr20 Real Hi-C drops 27.1% (2.87 to 2.09 GiB) while rebalancing haplotype lengths from 72.9 / 60.5 Mb to 66.2 / 67.2 Mb (true 67.0 / 66.1 Mb; H1/H2 Hamming 0.577% / 1.443% vs 0.451% / 2.033%, total wrong markers 1,994 to 1,984), and HG002 chr1 Real-Parent Trio† drops 19.9% (7.69 to 6.15 GiB) and runs 8.5% faster (848.8 vs 927.2 s).
+- **8 first-principles multi-coverage, phasing, routing, spectrum, and spectral-rank fixes (`0/8 -> 8/8` healthy):**
+  - Component-local depth & locus scaling in `CopyFlowModel`, `StringGraphEngine`, and `PrimaryWalks` eliminates diploid collapse and primary duplication on multi-coverage chromosomes/aneuploidies/species.
+  - Uniform monotone per-contig `artefact_bar = max(kConsensus, flow_depth * flow_alike)` eliminates the v1.1.0 non-monotone multi-plasmid drop (`3/3` circles on `two7`, `4/4` circles on `three7`).
+  - Fenwick collinear allelic-share Hi-C weighting (`origin.hpp`) eliminates segmental-duplication phase inversions and rebalances HG002 chr20 Hi-C haplotype lengths to 66.2 / 67.2 Mb (matching the true 67.0 / 66.1 Mb chromosome lengths).
+  - Base-mass read-containment fallback (`main.cpp`) eliminates single-outlier long-read wipeouts on Illumina PE datasets.
+  - Exact sequencing-error bubble test (`carina_short_multik.hpp`) replaces hardcoded `0.20 / 80 / 50% vs 5%` cutoffs and recovers 99.5% of 30x minor bacterial strains in Illumina PE mixtures.
+  - Lowest-peak Poisson-rise k-mer spectrum valley (`kmer_spectrum.hpp`) prevents deep plasmids from swallowing chromosomes into the error tail.
+  - Statistical parental-marker evidence check (`main.cpp`) replaces the hardcoded `n_h1 * 200 < Nr` Trio crash, enabling valid IBD/homozygous/male-X Trio assemblies with a clean warning.
+  - Scale-invariant normalized `bethe_hessian_spectral_rank` (`src/carina/gpu_bethe.py`) fixes scale-invariance and 1D banded-graph rank inversions.
+- **Thread-deterministic unsupervised latent pore-strand polishing (`shown_versions.hpp`) with zero-constant LOO predictive gate:** Fixed-point `mol_llr_fp` guarantees bit-exact 1t/4t/8t invariance even on strand-asymmetric ONT reads.
+- **Bit-exact alignment/polish speedups, 8 retired C3 constants, and memory-safety hardening:** L1 2-row ping-pong `ReadErrors::show`, zero-rebuild doubling-band `EditDistance`, parallel `build_from_contigs` with early CMS release, `active_rids` Pass-2 polishing, `cached_rle`/`dirty_ctg` incremental polishing, `prefetch_span()`, glibc `mallopt(M_MMAP_THRESHOLD, 4 MiB)`, 5 retired `ovl_graph.hpp` + 3 retired `hpc_seed.hpp` constants, 10/10 GCC & Clang `-Wall -Wextra -Werror -ftrivial-auto-var-init=pattern`, and 98/98 unpacked-sdist pytest.
+
 ## v1.1.0 (2026-12-26)
 
 ### Major Highlights

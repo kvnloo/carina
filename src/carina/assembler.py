@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from typing import Any, Sequence
 
 
@@ -294,6 +295,10 @@ class CarinaAssembler:
             raise RuntimeError(
                 f"carina_core exited with code {proc.returncode}:\n{proc.stderr[-1000:]}"
             )
+
+        for line in proc.stderr.splitlines():
+            if line.startswith("[WARNING] "):
+                warnings.warn(line.removeprefix("[WARNING] "), RuntimeWarning, stacklevel=2)
 
         stats: dict[str, Any] = {}
         if st_p.is_file() and st_p.stat().st_size > 0:
