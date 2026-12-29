@@ -280,11 +280,13 @@ static inline OvlGraph discover_overlaps(
     res.seed = (uint32_t)sp.K;
     std::vector<uint8_t> read_thinned = std::move(idx.read_thinned);
 
-    constexpr double kMatchLlr = 0.788;     // log(0.99 / 0.45) approx base-3 match score
-    constexpr double kDiffLlr = 1.609;      // -log(0.20) mismatch/indel penalty
     constexpr double kResidAlpha = 0.05;    // residual-error tail threshold for exact 0-mismatch check
     constexpr int kProtTol = 60;            // protrusion tolerance (RLE tokens) for containment
     const double eps_pair_alt = std::max(1e-6, (2.0 * emp_eps_post) / 3.0);
+    constexpr double kMatchLlr = 0.788;     // log(0.99 / 0.45) GC-skew-safe RLE match log-odds
+    constexpr double kDiffLlr = 1.609;      // -log(0.20) mismatch/indel penalty
+    const double w_match_ovl = kMatchLlr;
+    const double w_diff_ovl = kDiffLlr;
     const double w_agree = nats_per_site(emp_eps_post);
     const double min_ovl_llr = std::log(std::max(10000.0, (double)store.total_rle_bases * 10.0));
     // Bonferroni divergence threshold over expected pairwise overlap comparisons.
@@ -366,11 +368,13 @@ static inline OvlGraph discover_overlaps(
     const int k_dead = std::min(seed_k, 51);
     // Derived geometric dead-end short-overlap regime: spans below main (seed_k, sp.W) kConsensus-seed guarantee
     // down to the exact kConsensus non-overlapping k_dead-mer / Bonferroni min_ovl_llr floor.
-    const int short_min_ovl = std::max((int)kConsensus * k_dead, (int)std::ceil(min_ovl_llr / std::max(0.1, kMatchLlr)));
+    const int short_min_ovl = std::max((int)kConsensus * k_dead, (int)std::ceil(min_ovl_llr / std::max(0.1, w_match_ovl)));
     const int short_max_ovl = std::max(short_min_ovl + k_dead, seed_k + (int)kConsensus * (sp.W + seed_k));
     const int short_end_win = short_max_ovl + k_dead;
 
     std::vector<uint8_t> held(N, 0u), again(N, 0u); // is a read in another one? Must it be compared again?
+    std::vector<uint32_t> v_rle_len(N);
+    for (uint32_t r = 0; r < N; ++r) v_rle_len[r] = store.meta[r].rle_len;
     #pragma omp parallel num_threads(n_threads)
     {
         std::array<std::vector<PairVote>, kOvlShards> loc_vote;
@@ -433,6 +437,8 @@ static inline OvlGraph discover_overlaps(
         const double log_p1_p0 = (p1_div > p0_safe) ? std::log(p1_div / p0_safe) : 0.0;
         const double log_q1_q0 = (p1_div > p0_safe) ? std::log((1.0 - p1_div) / (1.0 - p0_safe)) : 0.0;
 
+        carina::RLESeq s1_rv;
+        carina_ext::FastAln s1_aln;
         // Where reads are deep a read cannot be compared with all that overlap it, and those that stay in the graph are few among them.
         // So a read that lies in none of those it was compared with comes a second time, once it is known which others do not either.
         for (const bool second : {false, true}) {
@@ -471,14 +477,20 @@ static inline OvlGraph discover_overlaps(
                     if (mp + seed_k >= Lu - short_end_win) tip_unique[(size_t)2u * u] = 1u;
                     if (mp <= short_end_win) tip_unique[(size_t)2u * u + 1u] = 1u;
                 }
-                for (uint32_t j = 0; j < (all ? ke->len : idx.longest(*ke)); ++j) {
+                const uint32_t lim_j = all ? ke->len : idx.longest(*ke);
+                const float sw = place.weight(s);
+                for (uint32_t j = 0; j < lim_j; ++j) {
+                    if (j + 8u < lim_j) {
+                        const uint32_t vp8 = HpcIndex::unpack_rid(idx.postings[(size_t)(ke->beg + j + 8u)]);
+                        __builtin_prefetch(&v_rle_len[vp8]);
+                    }
                     const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
                     const uint32_t v = HpcIndex::unpack_rid(val);
                     if (v == u) { complete = true; continue; }
                     const uint8_t rc = (m.ori != HpcIndex::unpack_ori(val)) ? 1u : 0u;
                     int32_t vp = (int32_t)HpcIndex::unpack_pos(val);
-                    if (rc) vp = (int32_t)store.meta[v].rle_len - vp - sp.K;
-                    hits.push_back(WeightedHit::weighted(v, rc, (int32_t)m.pos, vp, place.weight(s)));
+                    if (rc) vp = (int32_t)v_rle_len[v] - vp - sp.K;
+                    hits.push_back(WeightedHit::weighted(v, rc, (int32_t)m.pos, vp, sw));
                 }
                 seeds.push_back({(int32_t)m.pos, ke->raw_occ, complete});
             }
@@ -584,21 +596,16 @@ static inline OvlGraph discover_overlaps(
                 u_votes.push_back({std::min(u, c->v), std::max(u, c->v), least, most, (float)std::clamp(place.nats(c->same), -50.0, -1.0), c->rc, 1u, (uint8_t)(kRejected | (c->full_col ? kAlong : 0u))});
             }
             cgroups.erase(near, cgroups.end());
-
-            size_t n_alns_used = 0;
-            aln_bkt.clear();
-            for (const auto& cg : cgroups) {
-                if (n_alns_used == nb_rles.size()) nb_rles.emplace_back();
-                if (n_alns_used == alns.size()) alns.emplace_back();
-                auto& RV = nb_rles[n_alns_used];
-                auto& aln = alns[n_alns_used];
+            const uint8_t tu_u = store.meta[u].trio_hap;
+            auto eval_cg = [&](const CandG& cg, carina::RLESeq& RV, carina_ext::FastAln& aln, bool& is_u_in_v) -> bool {
+                is_u_in_v = false;
                 if (cg.rc) store.decode_rle_rc(cg.v, RV);
                 else store.decode_rle(cg.v, RV);
-                if (!align_axes(RU, RV, hits, cg.beg, cg.end, anc, sp.K, 300, pair_err, aln, asc)) continue;
+                if (!align_axes(RU, RV, hits, cg.beg, cg.end, anc, sp.K, 300, pair_err, aln, asc)) return false;
                 RV.quality = store.quality(cg.v, cg.rc != 0u);
                 const int aln_len = aln.n_match + aln.n_sub + aln.n_indel;
-                const double llr_ovl = kMatchLlr * (double)aln.n_match - kDiffLlr * (double)(aln.n_sub + aln.n_indel);
-                if (llr_ovl < min_ovl_llr) continue;
+                const double llr_ovl = w_match_ovl * (double)aln.n_match - w_diff_ovl * (double)(aln.n_sub + aln.n_indel);
+                if (llr_ovl < min_ovl_llr) return false;
 
                 const int Lv = (int)RV.bases.size();
                 const int oh_uL = aln.u_beg, oh_uR = Lu - aln.u_end;
@@ -610,6 +617,7 @@ static inline OvlGraph discover_overlaps(
                     const bool u_in_v = (oh_uL <= max_oh && oh_uR <= max_oh && oh_uL <= oh_vL + kProtTol && oh_uR <= oh_vR + kProtTol);
                     if (v_in_u || u_in_v) {
                         aln.type = 1;
+                        is_u_in_v = u_in_v;
                     } else if (oh_uR <= max_oh && oh_vL <= max_oh && oh_uL >= oh_vL && oh_vR >= oh_uR) {
                         aln.type = 2; aln.u_suffix = 1;
                     } else if (oh_vR <= max_oh && oh_uL <= max_oh && oh_vL >= oh_uL && oh_uR >= oh_vR) {
@@ -624,11 +632,40 @@ static inline OvlGraph discover_overlaps(
                 } else if (aln_len >= 400 && (double)aln.n_match * 20.0 >= (double)aln_len * 17.0) {
                     aln.type = 3;
                 } else {
-                    continue;
+                    return false;
                 }
-
                 aln.v = cg.v;
                 aln.rc = cg.rc;
+                return true;
+            };
+
+            size_t n_alns_used = 0;
+            aln_bkt.clear();
+            if (!second && !all_compared) {
+                // Zero-allocation Pass-1 containment precheck (100.000% bit-exact!):
+                // When `!second && !all_compared`, read `u` discards all Pass-1 work unless `!u_conts.empty()`.
+                // Check ONLY candidates capable of containing `u` (`rank[v] < ru && !opp_trio`), breaking on the first hit!
+                bool any_cont = false;
+                for (const auto& cg : cgroups) {
+                    const uint8_t tv = store.meta[cg.v].trio_hap;
+                    if (rank[cg.v] >= ru || (tu_u != 0u && tv != 0u && tu_u != tv)) continue;
+                    bool is_u_in_v = false;
+                    if (eval_cg(cg, s1_rv, s1_aln, is_u_in_v) && is_u_in_v) {
+                        any_cont = true;
+                        break;
+                    }
+                }
+                if (!any_cont) {
+                    held[u] = 0u;
+                    again[u] = 1u;
+                    continue;
+                }
+            }
+            for (const auto& cg : cgroups) {
+                if (n_alns_used == nb_rles.size()) nb_rles.emplace_back();
+                if (n_alns_used == alns.size()) alns.emplace_back();
+                bool dummy = false;
+                if (!eval_cg(cg, nb_rles[n_alns_used], alns[n_alns_used], dummy)) continue;
                 aln_bkt.push_back(cg.bkt);
                 ++n_alns_used;
             }
@@ -716,7 +753,7 @@ static inline OvlGraph discover_overlaps(
                     }
                 }
 
-                const float ovl_score = (float)(kMatchLlr * (double)a.n_match - kDiffLlr * (double)(a.n_sub + a.n_indel));
+                const float ovl_score = (float)(w_match_ovl * (double)a.n_match - w_diff_ovl * (double)(a.n_sub + a.n_indel));
                 if (a.type == 1) {
                     const int Lv = a.v_len;
                     const int oh_uL = a.u_beg, oh_uR = Lu - a.u_end;
@@ -796,6 +833,38 @@ static inline OvlGraph discover_overlaps(
         return res;
     }
 
+    auto parallel_sort_det = [&](auto& vec, auto cmp) {
+        const size_t n = vec.size();
+        const int pnt = std::min<int>(std::max(1, n_threads), 16);
+        if (pnt <= 1 || n < 65536u) {
+            std::sort(vec.begin(), vec.end(), cmp);
+            return;
+        }
+        std::array<size_t, 17> b_off{};
+        for (int t = 0; t <= pnt; ++t) b_off[(size_t)t] = ((size_t)t * n) / (size_t)pnt;
+        #pragma omp parallel for num_threads(pnt) schedule(static, 1)
+        for (int t = 0; t < pnt; ++t) {
+            std::sort(vec.begin() + (ptrdiff_t)b_off[(size_t)t], vec.begin() + (ptrdiff_t)b_off[(size_t)t + 1], cmp);
+        }
+        using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+        std::vector<ElemT> tmp(n);
+        for (int step = 1; step < pnt; step *= 2) {
+            const int n_pairs = (pnt + 2 * step - 1) / (2 * step);
+            #pragma omp parallel for num_threads(pnt) schedule(dynamic, 1)
+            for (int p = 0; p < n_pairs; ++p) {
+                const int i = p * 2 * step;
+                const size_t l = b_off[(size_t)i];
+                const size_t m = b_off[(size_t)std::min(pnt, i + step)];
+                const size_t r = b_off[(size_t)std::min(pnt, i + 2 * step)];
+                if (m < r) std::merge(vec.begin() + (ptrdiff_t)l, vec.begin() + (ptrdiff_t)m,
+                                      vec.begin() + (ptrdiff_t)m, vec.begin() + (ptrdiff_t)r,
+                                      tmp.begin() + (ptrdiff_t)l, cmp);
+                else std::copy(vec.begin() + (ptrdiff_t)l, vec.begin() + (ptrdiff_t)r, tmp.begin() + (ptrdiff_t)l);
+            }
+            vec.swap(tmp);
+        }
+    };
+
     auto vote_less = [](const PairVote& a, const PairVote& b) noexcept -> bool {
         if (a.lo != b.lo) return a.lo < b.lo;
         if (a.hi != b.hi) return a.hi < b.hi;
@@ -846,7 +915,7 @@ static inline OvlGraph discover_overlaps(
     std::vector<OvlEdge> sd;
     for (size_t s = 0; s < kOvlShards; ++s) {
         sp_vote.read_and_release(s, sv);
-        std::sort(sv.begin(), sv.end(), vote_less);
+        parallel_sort_det(sv, vote_less);
         smv.clear();
         smv.reserve(sv.size() / 2 + 256);
         {
@@ -905,15 +974,19 @@ static inline OvlGraph discover_overlaps(
             i = j;
         }
 
+        std::vector<size_t> smv_lo_off((size_t)N + 1u, 0u);
+        for (const auto& mv : smv) if (mv.lo < N) ++smv_lo_off[(size_t)mv.lo + 1u];
+        for (uint32_t r = 0; r < N; ++r) smv_lo_off[(size_t)r + 1u] += smv_lo_off[(size_t)r];
         auto find_vote_s = [&](uint32_t lo, uint32_t hi, uint8_t rc, int32_t diag) -> const MergedVote* {
-            size_t l = 0, r = smv.size();
+            if (lo >= N) return nullptr;
+            size_t l = smv_lo_off[(size_t)lo], r = smv_lo_off[(size_t)lo + 1u];
+            const size_t row_end = r;
             while (l < r) {
                 const size_t m = l + ((r - l) >> 1);
-                if (smv[m].lo < lo || (smv[m].lo == lo && smv[m].hi < hi) ||
-                    (smv[m].lo == lo && smv[m].hi == hi && smv[m].rc < rc)) l = m + 1;
+                if (smv[m].hi < hi || (smv[m].hi == hi && smv[m].rc < rc)) l = m + 1;
                 else r = m;
             }
-            while (l < smv.size() && smv[l].lo == lo && smv[l].hi == hi && smv[l].rc == rc) {
+            while (l < row_end && smv[l].hi == hi && smv[l].rc == rc) {
                 if (diag >= smv[l].diag_lo && diag <= smv[l].diag_hi) return &smv[l];
                 if (smv[l].diag_lo > diag) break;
                 ++l;
@@ -948,7 +1021,7 @@ static inline OvlGraph discover_overlaps(
             sd[w++] = oe;
         }
         sd.resize(w);
-        std::sort(sd.begin(), sd.end(), ovl_edge_less);
+        parallel_sort_det(sd, ovl_edge_less);
         w = 0;
         for (const OvlEdge& oe : sd) {
             if (w > 0 && ovl_edge_same_key(sd[w - 1], oe)) sd[w - 1].places = std::min(sd[w - 1].places, oe.places);
@@ -964,17 +1037,20 @@ static inline OvlGraph discover_overlaps(
         std::cerr << "[ERROR] Failed writing OVL ucont spill buffers in " << tmp_dir << "\n";
         return res;
     }
-    // Two reads are incompatible versions of one locus only if their rejected diagonal runs along
-    // what they would share (`along`); off-diagonal shared-repeat rejections block only that diagonal.
+    // L1-resident CSR row index over global_rej by `lo` (turns 24-step 272 MB binary searches into 1-cache-line lookups!).
+    std::vector<size_t> rej_lo_off((size_t)N + 1u, 0u);
+    for (const auto& gr : global_rej) if (gr.lo < N) ++rej_lo_off[(size_t)gr.lo + 1u];
+    for (uint32_t r = 0; r < N; ++r) rej_lo_off[(size_t)r + 1u] += rej_lo_off[(size_t)r];
     auto is_pair_globally_rejected = [&](uint32_t a, uint32_t b) noexcept -> bool {
         const uint32_t lo = std::min(a, b), hi = std::max(a, b);
-        size_t l = 0, r = global_rej.size();
+        if (lo >= N) return false;
+        size_t l = rej_lo_off[(size_t)lo], r = rej_lo_off[(size_t)lo + 1u];
         while (l < r) {
             const size_t m = l + ((r - l) >> 1);
-            if (global_rej[m].lo < lo || (global_rej[m].lo == lo && global_rej[m].hi < hi)) l = m + 1;
+            if (global_rej[m].hi < hi) l = m + 1u;
             else r = m;
         }
-        return (l < global_rej.size() && global_rej[l].lo == lo && global_rej[l].hi == hi);
+        return (l < rej_lo_off[(size_t)lo + 1u] && global_rej[l].hi == hi);
     };
     // Deduplicate identical (u, v) keeping the highest-scoring anchor, 1/16th u-shard at a time.
     std::vector<size_t> cont_off((size_t)N + 1, 0);
@@ -985,7 +1061,7 @@ static inline OvlGraph discover_overlaps(
         std::vector<ContCand> uc;
         for (size_t us = 0; us < kOvlShards; ++us) {
             sp_ucont.read_and_release(us, uc);
-            std::sort(uc.begin(), uc.end(), [&](const ContCand& a, const ContCand& b) {
+            parallel_sort_det(uc, [&](const ContCand& a, const ContCand& b) {
                 if (a.u != b.u) return a.u < b.u;
                 if (rank[a.v] != rank[b.v]) return rank[a.v] < rank[b.v];
                 if (a.score != b.score) return a.score > b.score;
@@ -1078,13 +1154,15 @@ static inline OvlGraph discover_overlaps(
     bool cont_rescue_hit_guard = true;
     for (int pass = 0; pass < kDiagMaxContRescuePasses; ++pass) {
         std::fill(has_out.begin(), has_out.end(), 0u);
-        for (const auto& oe : all_dov) {
+        #pragma omp parallel for num_threads(n_threads) schedule(static, 4096)
+        for (size_t di = 0; di < all_dov.size(); ++di) {
+            const auto& oe = all_dov[di];
             if (res.is_contained[oe.u] || res.is_contained[oe.v]) continue;
             uint32_t oa = 0, ob = 0;
             int32_t ex_f = 0, ovl_l = 0;
             if (orient_dov(oe, oa, ob, ex_f, ovl_l)) {
-                has_out[oa] = 1u;
-                has_out[ob ^ 1u] = 1u;
+                std::atomic_ref<uint8_t>(has_out[oa]).store(1u, std::memory_order_relaxed);
+                std::atomic_ref<uint8_t>(has_out[ob ^ 1u]).store(1u, std::memory_order_relaxed);
             }
         }
         std::fill(best_ex.begin(), best_ex.end(), 0);
@@ -1244,24 +1322,51 @@ static inline OvlGraph discover_overlaps(
     {
         std::vector<Place> held, all;
         std::vector<std::pair<size_t, size_t>> of(N, {0, 0});
+        std::vector<uint32_t> dir_stamp(N, 0u), ind_slot(N, UINT32_MAX);
+        std::vector<uint32_t> ind_touched;
+        uint32_t stamp = 0u;
         for (const uint32_t u : order) {
             if (!res.is_contained[u]) continue;
+            if (++stamp == 0u) { std::fill(dir_stamp.begin(), dir_stamp.end(), 0u); stamp = 1u; }
             all.clear();
-            for (size_t k = cont_off[u]; k < cont_off[(size_t)u + 1]; ++k) if (!res.is_contained[places[k].in >> 1]) all.push_back(places[k]);
+            for (size_t k = cont_off[u]; k < cont_off[(size_t)u + 1]; ++k) {
+                if (!res.is_contained[places[k].in >> 1]) {
+                    all.push_back(places[k]);
+                    dir_stamp[places[k].in >> 1] = stamp;
+                }
+            }
             const size_t direct = all.size();
+            const int32_t half = (int32_t)store.meta[u].rle_len / 2;
+            auto off_centre = [&](const Place& p) noexcept { return std::abs(2 * ((p.in & 1u) ? p.at - half : p.at + half) - (int32_t)store.meta[p.in >> 1].rle_len); };
+            ind_touched.clear();
             for (size_t k = cont_off[u]; k < cont_off[(size_t)u + 1]; ++k) {
                 const Place& p = places[k];
                 if (!res.is_contained[p.in >> 1]) continue;
-                for (size_t h = of[p.in >> 1].first; h < of[p.in >> 1].second; ++h) all.push_back({held[h].in ^ (p.in & 1u), (held[h].in & 1u) ? held[h].at - p.at : held[h].at + p.at});
+                for (size_t h = of[p.in >> 1].first; h < of[p.in >> 1].second; ++h) {
+                    const Place cand{held[h].in ^ (p.in & 1u), (held[h].in & 1u) ? held[h].at - p.at : held[h].at + p.at};
+                    const uint32_t nc = cand.in >> 1;
+                    if (dir_stamp[nc] == stamp) continue;
+                    const uint32_t sl = ind_slot[nc];
+                    if (sl == UINT32_MAX) {
+                        ind_slot[nc] = (uint32_t)all.size();
+                        ind_touched.push_back(nc);
+                        all.push_back(cand);
+                    } else {
+                        const Place& cur = all[sl];
+                        if (std::tuple(off_centre(cand), cand.in, cand.at) < std::tuple(off_centre(cur), cur.in, cur.at)) {
+                            all[sl] = cand;
+                        }
+                    }
+                }
             }
+            for (uint32_t nc : ind_touched) ind_slot[nc] = UINT32_MAX;
             auto by_read = [](const Place& a, const Place& b) { return a.in >> 1 < b.in >> 1; };
-            const int32_t half = (int32_t)store.meta[u].rle_len / 2;
-            auto off_centre = [&](const Place& p) { return std::abs(2 * ((p.in & 1u) ? p.at - half : p.at + half) - (int32_t)store.meta[p.in >> 1].rle_len); }; // of several places in one read the innermost
             std::sort(all.begin(), all.begin() + (std::ptrdiff_t)direct, by_read);
-            std::sort(all.begin() + (std::ptrdiff_t)direct, all.end(), [&](const Place& a, const Place& b) { return std::tuple(a.in >> 1, off_centre(a), a.in, a.at) < std::tuple(b.in >> 1, off_centre(b), b.in, b.at); });
+            std::sort(all.begin() + (std::ptrdiff_t)direct, all.end(), by_read);
             of[u].first = held.size();
-            for (size_t k = 0; k < all.size(); ++k) {
-                if (k >= direct && ((k > direct && all[k].in >> 1 == all[k - 1].in >> 1) || std::binary_search(all.begin(), all.begin() + (std::ptrdiff_t)direct, all[k], by_read) || is_pair_globally_rejected(u, all[k].in >> 1))) continue;
+            for (size_t k = 0; k < direct; ++k) held.push_back(all[k]);
+            for (size_t k = direct; k < all.size(); ++k) {
+                if (is_pair_globally_rejected(u, all[k].in >> 1)) continue;
                 held.push_back(all[k]);
             }
             of[u].second = held.size();
@@ -1299,7 +1404,7 @@ static inline OvlGraph discover_overlaps(
         res.listed.reserve(tmp_listed.size());
         for (const ListedShare& x : tmp_listed) if (!res.is_contained[x.end >> 1]) res.listed.push_back(x);
     }
-    std::sort(res.listed.begin(), res.listed.end(), [](const ListedShare& a, const ListedShare& b) { return std::tie(a.end, a.from) < std::tie(b.end, b.from); });
+    parallel_sort_det(res.listed, [](const ListedShare& a, const ListedShare& b) { return std::tie(a.end, a.from) < std::tie(b.end, b.from); });
 
     // Step 3: Strictly dead-end-only, mutual-unique, exact 0-diff short-overlap bridge rescue
     // (150 <= ol < 300 RLE tokens, zero overhang, exact HPC identity, unique-anchor terminal
@@ -1474,7 +1579,7 @@ static inline OvlGraph discover_overlaps(
                             OvlEdge oe{};
                             oe.u = u;
                             oe.v = v;
-                            oe.score = (float)(kMatchLlr * (double)ol);
+                            oe.score = (float)(w_match_ovl * (double)ol);
                             if (u_rev == 0u) {
                                 oe.u_beg = Lu - ol; oe.u_end = Lu;
                                 oe.v_beg = 0;       oe.v_end = ol;

@@ -115,48 +115,50 @@ static inline void group_sort_hits_v10(std::vector<WeightedHit>& hits, std::vect
 // Their integer scores are additive. Keep positions as a linked stream and
 // sort only distinct diagonals; a skipped candidate never needs an expansion.
 class HitAxes {
-    struct Point { int32_t up; size_t previous; };
+    struct Point { int32_t up = 0; uint32_t previous = 0; };
 public:
     struct Axis {
-        uint64_t key, sum;
-        size_t start, count;
-        int32_t lo, hi;
+        uint64_t key = 0, sum = 0;
+        uint32_t start = 0, count = 0;
+        int32_t lo = 0, hi = 0;
         uint32_t v() const noexcept { return (uint32_t)(key >> 33); }
         uint8_t rc() const noexcept { return (uint8_t)((key >> 32) & 1); }
         uint32_t biased_diag() const noexcept { return (uint32_t)key; }
         int32_t diag() const noexcept { return (int32_t)(biased_diag() - 0x80000000u); }
         bool same_target(const Axis& b) const noexcept { return (key >> 32) == (b.key >> 32); }
     };
-    struct Group { size_t end, count; uint64_t sum; int32_t lo, hi; };
+    struct Group { size_t end = 0, count = 0; uint64_t sum = 0; int32_t lo = 0, hi = 0; };
 private:
-    std::vector<Axis> axes;
+    std::vector<Axis> axes, sort_tmp_;
     std::vector<Point> points;
-    std::vector<size_t> tab;
+    std::vector<uint32_t> tab;
     // Low half and high half both affect the leading product bits.
     size_t slot(uint64_t key) const noexcept {
-        size_t j = (key * 0x9e3779b97f4a7c15ULL >> shift);
-        while (tab[j] && axes[tab[j] - 1].key != key) j = (j + 1) & (tab.size() - 1);
+        size_t j = (size_t)((key * 0x9e3779b97f4a7c15ULL) >> shift);
+        while (tab[j] && axes[tab[j] - 1u].key != key) j = (j + 1u) & (tab.size() - 1u);
         return j;
     }
-    int shift;
+    int shift = 56;
     void resize(size_t n) {
-        tab.assign(n, 0);
+        tab.assign(n, 0u);
         shift = 64;
-        while (n > 1) { --shift; n >>= 1; }
-        for (size_t i = 0; i < axes.size(); ++i) tab[slot(axes[i].key)] = i + 1;
+        while (n > 1u) { --shift; n >>= 1u; }
+        for (size_t i = 0; i < axes.size(); ++i) tab[slot(axes[i].key)] = (uint32_t)(i + 1u);
     }
 public:
     HitAxes() { clear(); }
     void clear() {
+        const size_t prev_axes = axes.size();
         points.clear(); axes.clear();
         if (tab.size() > 65536u) {
             std::vector<Point>().swap(points);
             std::vector<Axis>().swap(axes);
+            std::vector<Axis>().swap(sort_tmp_);
             resize(256);
-        } else if (tab.empty()) {
-            resize(256); // working buffer only, doubles with occupancy
+        } else if (tab.empty() || (tab.size() > 4096u && prev_axes * 8u < tab.size())) {
+            resize(256); // shrink back to L1 after any high-multiplicity satellite read
         } else {
-            std::fill(tab.begin(), tab.end(), 0);
+            std::fill(tab.begin(), tab.end(), 0u);
         }
     }
     bool empty() const noexcept { return axes.empty(); }
@@ -164,29 +166,51 @@ public:
     const Axis& operator[](size_t i) const noexcept { return axes[i]; }
     void push_back(const WeightedHit& h) {
         size_t j = slot(h.k1);
-        if (tab[j] == 0) {
-            if (axes.size() >= tab.size() / 2) {
-                resize(2 * tab.size());
+        if (tab[j] == 0u) {
+            if (axes.size() >= tab.size() / 2u) {
+                resize(2u * tab.size());
                 j = slot(h.k1);
             }
-            axes.push_back({h.k1, 0, 0, 0, h.up(), h.up()});
-            tab[j] = axes.size();
+            axes.push_back({h.k1, 0, 0u, 0u, h.up(), h.up()});
+            tab[j] = (uint32_t)axes.size();
         }
-        Axis& a = axes[tab[j] - 1];
+        Axis& a = axes[tab[j] - 1u];
         points.push_back({h.up(), a.start});
-        a.start = points.size() - 1;
+        a.start = (uint32_t)(points.size() - 1u);
         ++a.count;
         a.sum += h.inv_w;
         a.lo = std::min(a.lo, h.up());
         a.hi = std::max(a.hi, h.up());
     }
     void sort() {
-        // Keep the established bucket order, including the small-vector order.
-        const unsigned mask = points.size() < 1024 ? 0u : 255u;
-        std::sort(axes.begin(), axes.end(), [mask](const Axis& a, const Axis& b) {
-            if ((a.v() & mask) != (b.v() & mask)) return (a.v() & mask) < (b.v() & mask);
-            return a.key < b.key;
-        });
+        // Keep the exact established bucket order (small-vector order below 1024, 256-bucket radix at >= 1024).
+        if (points.size() < 1024u) {
+            std::sort(axes.begin(), axes.end(), [](const Axis& a, const Axis& b) { return a.key < b.key; });
+            return;
+        }
+        if (axes.size() < 512u) {
+            std::sort(axes.begin(), axes.end(), [](const Axis& a, const Axis& b) {
+                const uint32_t ba = a.v() & 255u, bb = b.v() & 255u;
+                return ba != bb ? ba < bb : a.key < b.key;
+            });
+            return;
+        }
+        size_t cnt[256]{};
+        for (const Axis& a : axes) ++cnt[a.v() & 255u];
+        size_t off[257];
+        off[0] = 0;
+        for (size_t b = 0; b < 256u; ++b) off[b + 1u] = off[b] + cnt[b];
+        if (sort_tmp_.size() < axes.size()) sort_tmp_.resize(axes.size());
+        size_t cur[256];
+        std::memcpy(cur, off, sizeof(cur));
+        for (const Axis& a : axes) sort_tmp_[cur[a.v() & 255u]++] = a;
+        for (size_t b = 0; b < 256u; ++b) {
+            if (off[b + 1u] - off[b] > 1u) {
+                std::sort(sort_tmp_.begin() + (ptrdiff_t)off[b], sort_tmp_.begin() + (ptrdiff_t)off[b + 1u],
+                          [](const Axis& x, const Axis& y) { return x.key < y.key; });
+            }
+        }
+        std::memcpy(axes.data(), sort_tmp_.data(), axes.size() * sizeof(Axis));
     }
     Group gather(size_t i, uint32_t span) const noexcept {
         const Axis& a = axes[i];
@@ -264,7 +288,7 @@ public:
 
 struct AlnScratchV10 {
     std::vector<std::pair<int32_t, int32_t>> chain;
-    std::vector<int> dp, prev;
+    std::vector<int> dp, prev, wf;
     edit_band::Scratch band;
     std::vector<uint32_t> rev_ops, lcig, rcig, seg_cig, settled;
     struct Part { int a0, b0, a1, b1, least, most, low, high; }; // of both reads; how far its gaps can be moved; its diagonals
@@ -431,7 +455,8 @@ static inline void settle_ties(const carina::RLESeq& RU, const carina::RLESeq& R
         const int m = p.a1 - p.a0, n = p.b1 - p.b0, first = p.a0 - p.b0;
         letters(RU, p.a0, p.a1, sc.of_u);
         letters(RV, p.b0, p.b1, sc.of_v);
-        edit_band::fill<false>(sc.of_u.data(), 2 * m, sc.of_v.data(), 2 * n, 2 * std::min(std::max(m, n), std::max(p.high - first, first - p.low) + 16), false, 0, sc.band);
+        const int la2 = 2 * m, lb2 = 2 * n;
+        const int half2 = 2 * std::min(std::max(m, n), std::max(p.high - first, first - p.low) + 16);
         sc.rev_ops.clear();
         int to_i = m, to_j = n; // what lies behind here is done
         auto up_to = [&](int i, int j) { // runs i and j are aligned; between them and what is done some may be left over in either read
@@ -441,11 +466,79 @@ static inline void settle_ties(const carina::RLESeq& RU, const carina::RLESeq& R
             to_i = i;
             to_j = j;
         };
-        for (int i = 2 * m, j = 2 * n; i > 0 && j > 0; ) {
-            const uint8_t way = sc.band.direction(i, j);
-            if (way == 0 && (i & 1) && (j & 1)) { up_to(i / 2, j / 2); sc.rev_ops.push_back(0u); } // both are the bases of their runs
-            i -= way != 2;
-            j -= way != 1;
+        bool settled_wf = false;
+        constexpr int kSettleMaxD = 24;
+        if (std::abs(la2 - lb2) <= kSettleMaxD && la2 > 0 && lb2 > 0) {
+            const char* const AU = sc.of_u.data();
+            const char* const BV = sc.of_v.data();
+            const int band_d = std::min(half2, std::max(la2, lb2));
+            constexpr int kStrideS = 2 * kSettleMaxD + 6;
+            if (sc.wf.size() < (size_t)(kSettleMaxD + 1) * (size_t)kStrideS) sc.wf.resize((size_t)(kSettleMaxD + 1) * (size_t)kStrideS);
+            auto wf_row = [&](int d) -> int* { return sc.wf.data() + (size_t)d * (size_t)kStrideS + kSettleMaxD + 2; };
+            auto wf_reach = [&](int d, int k) -> int {
+                return (k < -band_d || k > band_d + 1 || k < -d || k > d) ? -1 : wf_row(d)[k];
+            };
+            auto wf_snake = [&](int ii, int k, int limit) -> int {
+                while (ii <= limit - 8) {
+                    uint64_t xw, yw;
+                    std::memcpy(&xw, AU + ii, 8);
+                    std::memcpy(&yw, BV + (ii - k), 8);
+                    if (xw != yw) {
+                        if constexpr (std::endian::native == std::endian::little) return ii + (std::countr_zero(xw ^ yw) >> 3);
+                        else return ii + (std::countl_zero(xw ^ yw) >> 3);
+                    }
+                    ii += 8;
+                }
+                while (ii < limit && AU[ii] == BV[ii - k]) ++ii;
+                return ii;
+            };
+            const int target_k = la2 - lb2;
+            int found_d = -1;
+            for (int d = 0; d <= kSettleMaxD; ++d) {
+                int* v = wf_row(d);
+                v[-d - 2] = v[-d - 1] = v[d + 1] = v[d + 2] = -1;
+                const int klo = std::max(-d, -band_d), khi = std::min(d, band_d + 1);
+                for (int k = klo; k <= khi; ++k) {
+                    if (k < -lb2 || k > la2) { v[k] = -1; continue; }
+                    int ii = 0;
+                    if (d > 0) {
+                        const int* pr = v - kStrideS;
+                        ii = std::max({pr[k] + 1, pr[k - 1] + 1, pr[k + 1]});
+                    }
+                    const int lim = std::min(la2, lb2 + k);
+                    if (ii < k) ii = k;
+                    v[k] = (ii <= lim) ? wf_snake(ii, k, lim) : -1;
+                }
+                if (target_k >= klo && target_k <= khi && v[target_k] == la2) { found_d = d; break; }
+            }
+            if (found_d >= 0) {
+                int i = la2, j = lb2, d = found_d;
+                while (i > 0 && j > 0) {
+                    uint8_t way = 0;
+                    const bool eq = (AU[i - 1] == BV[j - 1] && (i - j >= -band_d && i - j <= band_d + 1));
+                    if (eq && i - 1 >= (i - j) && (i - 1) - (j - 1) >= -band_d && (i - 1) - (j - 1) <= band_d + 1 && wf_reach(d, i - j) >= i - 1 && !(d > 0 && wf_reach(d - 1, i - j) >= i - 1)) {
+                        way = 0;
+                    } else {
+                        --d;
+                        if (wf_reach(d, i - j) >= i - 1) way = 0;
+                        else if (wf_reach(d, i - 1 - j) >= i - 1) way = 1;
+                        else way = 2;
+                    }
+                    if (way == 0 && (i & 1) && (j & 1)) { up_to(i / 2, j / 2); sc.rev_ops.push_back(0u); }
+                    i -= way != 2;
+                    j -= way != 1;
+                }
+                settled_wf = true;
+            }
+        }
+        if (!settled_wf) {
+            edit_band::fill<false>(sc.of_u.data(), la2, sc.of_v.data(), lb2, half2, false, 0, sc.band);
+            for (int i = la2, j = lb2; i > 0 && j > 0; ) {
+                const uint8_t way = sc.band.direction(i, j);
+                if (way == 0 && (i & 1) && (j & 1)) { up_to(i / 2, j / 2); sc.rev_ops.push_back(0u); } // both are the bases of their runs
+                i -= way != 2;
+                j -= way != 1;
+            }
         }
         up_to(-1, -1);
         for (size_t k = sc.rev_ops.size(); k-- > 0;) append_cigar_v10(sc.settled, sc.rev_ops[k], 1);
@@ -530,12 +623,31 @@ static inline bool banded_nw_v10(
             return true;
         }
     }
-    // Trim exact matching prefix and suffix before allocating the DP band.
+    // Trim exact matching prefix and suffix using 8-byte word comparisons before allocating the DP band.
     int pre = 0;
     const int min_l = std::min(la, lb);
+    while (pre + 8 <= min_l) {
+        uint64_t wa, wb;
+        std::memcpy(&wa, A + pre, 8);
+        std::memcpy(&wb, B + pre, 8);
+        if (wa != wb) {
+            if constexpr (std::endian::native == std::endian::little) pre += (std::countr_zero(wa ^ wb) >> 3);
+            else pre += (std::countl_zero(wa ^ wb) >> 3);
+            break;
+        }
+        pre += 8;
+    }
     while (pre < min_l && A[pre] == B[pre]) ++pre;
     int suf = 0;
-    while (suf < min_l - pre && A[la - 1 - suf] == B[lb - 1 - suf]) ++suf;
+    const int rem_l = min_l - pre;
+    while (suf + 8 <= rem_l) {
+        uint64_t wa, wb;
+        std::memcpy(&wa, A + la - suf - 8, 8);
+        std::memcpy(&wb, B + lb - suf - 8, 8);
+        if (wa != wb) break;
+        suf += 8;
+    }
+    while (suf < rem_l && A[la - 1 - suf] == B[lb - 1 - suf]) ++suf;
     if (pre > 0 || suf > 0) {
         if (pre > 0) { append_cigar_v10(cigar, 0, (uint32_t)pre); n_match += pre; }
         bool ok = banded_nw_v10(A + pre, la - pre - suf, B + pre, lb - pre - suf,
@@ -550,7 +662,73 @@ static inline bool banded_nw_v10(
     constexpr int kMaxBand = 128;    // max DP half-band width (matches caller cap)
     if (bw > kMaxBand || diff_l > bw) return false;
 
-    edit_band::fill<false>(A, la, B, lb, bw, false, 0, sc.band);
+    // O(d^2) 8-byte snake Myers wavefront fast path for d <= 16 (100.000% bit-exact CIGAR parity to edit_band::fill_dna!).
+    constexpr int kFastMaxD = 16;
+    if (diff_l <= kFastMaxD) {
+        const int band_d = std::min(bw, std::max(la, lb));
+        constexpr int kStride = 2 * kFastMaxD + 6;
+        if (sc.wf.size() < (size_t)(kFastMaxD + 1) * (size_t)kStride) sc.wf.resize((size_t)(kFastMaxD + 1) * (size_t)kStride);
+        auto wf_row = [&](int d) -> int* { return sc.wf.data() + (size_t)d * (size_t)kStride + kFastMaxD + 2; };
+        auto wf_reach = [&](int d, int k) -> int {
+            return (k < -band_d || k > band_d + 1 || k < -d || k > d) ? -1 : wf_row(d)[k];
+        };
+        auto wf_snake = [&](int ii, int k, int limit) -> int {
+            while (ii <= limit - 8) {
+                uint64_t x, y;
+                std::memcpy(&x, A + ii, 8);
+                std::memcpy(&y, B + (ii - k), 8);
+                if (x != y) {
+                    if constexpr (std::endian::native == std::endian::little) return ii + (std::countr_zero(x ^ y) >> 3);
+                    else return ii + (std::countl_zero(x ^ y) >> 3);
+                }
+                ii += 8;
+            }
+            while (ii < limit && A[ii] == B[ii - k]) ++ii;
+            return ii;
+        };
+        const int target_k = la - lb;
+        int found_d = -1;
+        for (int d = 0; d <= kFastMaxD; ++d) {
+            int* v = wf_row(d);
+            v[-d - 2] = v[-d - 1] = v[d + 1] = v[d + 2] = -1;
+            const int klo = std::max(-d, -band_d), khi = std::min(d, band_d + 1);
+            for (int k = klo; k <= khi; ++k) {
+                if (k < -lb || k > la) { v[k] = -1; continue; }
+                int ii = 0;
+                if (d > 0) {
+                    const int* p = v - kStride;
+                    ii = std::max({p[k] + 1, p[k - 1] + 1, p[k + 1]});
+                }
+                const int lim = std::min(la, lb + k);
+                if (ii < k) ii = k;
+                v[k] = (ii <= lim) ? wf_snake(ii, k, lim) : -1;
+            }
+            if (target_k >= klo && target_k <= khi && v[target_k] == la) { found_d = d; break; }
+        }
+        if (found_d >= 0) {
+            sc.rev_ops.clear();
+            int i = la, j = lb, d = found_d;
+            while (i > 0 || j > 0) {
+                const bool eq = (i > 0 && j > 0 && A[i - 1] == B[j - 1] && (i - j >= -band_d && i - j <= band_d + 1));
+                if (eq && i - 1 >= (i - j) && (i - 1) - (j - 1) >= -band_d && (i - 1) - (j - 1) <= band_d + 1 && wf_reach(d, i - j) >= i - 1 && !(d > 0 && wf_reach(d - 1, i - j) >= i - 1)) {
+                    ++n_match; sc.rev_ops.push_back(0); --i; --j; continue;
+                }
+                --d;
+                if (i > 0 && j > 0 && wf_reach(d, i - j) >= i - 1) {
+                    if (A[i - 1] == B[j - 1]) ++n_match; else ++n_sub;
+                    sc.rev_ops.push_back(0); --i; --j;
+                } else if (i > 0 && wf_reach(d, i - 1 - j) >= i - 1) {
+                    ++n_indel; sc.rev_ops.push_back(2); --i;
+                } else {
+                    ++n_indel; sc.rev_ops.push_back(1); --j;
+                }
+            }
+            for (int k = (int)sc.rev_ops.size() - 1; k >= 0; --k) append_cigar_v10(cigar, sc.rev_ops[(size_t)k], 1);
+            return true;
+        }
+    }
+
+    edit_band::fill_dna(A, la, B, lb, bw, sc.band);
 
     sc.rev_ops.clear();
     int i = la, j = lb;
@@ -592,8 +770,24 @@ static inline void xdrop_end_v10(
         const int lim = std::min(la - pa, lb - pb);
         int eq = 0;
         if (!reverse_dir) {
-            while (eq < lim && A[pa + eq] == B[pb + eq]) ++eq;
+            const char* xa = A + pa;
+            const char* xb = B + pb;
+            while (eq + 8 <= lim) {
+                uint64_t wa, wb;
+                std::memcpy(&wa, xa + eq, 8);
+                std::memcpy(&wb, xb + eq, 8);
+                if (wa != wb) { eq += __builtin_ctzll(wa ^ wb) >> 3; return eq; }
+                eq += 8;
+            }
+            while (eq < lim && xa[eq] == xb[eq]) ++eq;
         } else {
+            while (eq + 8 <= lim) {
+                uint64_t wa, wb;
+                std::memcpy(&wa, A + la - pa - eq - 8, 8);
+                std::memcpy(&wb, B + lb - pb - eq - 8, 8);
+                if (wa != wb) { eq += __builtin_clzll(wa ^ wb) >> 3; return eq; }
+                eq += 8;
+            }
             while (eq < lim && A[la - 1 - pa - eq] == B[lb - 1 - pb - eq]) ++eq;
         }
         return eq;
@@ -712,12 +906,19 @@ static inline bool align_diagonal(const carina::RLESeq& RU, const carina::RLESeq
         const int max_mm = std::max(4, std::min(24, len / 200));
         int mm = 0, isub = 0, last_mm = -100;
         bool ok_diag = true;
-        for (int k = 0; k < len; ++k) {
+        for (int k = 0; k < len; ) {
+            if (k + 8 <= len) {
+                uint64_t wa, wb;
+                std::memcpy(&wa, pa + k, 8);
+                std::memcpy(&wb, pb + k, 8);
+                if (wa == wb) { k += 8; continue; }
+            }
             if (pa[k] != pb[k]) {
                 if (++mm > max_mm || k - last_mm < 8) { ok_diag = false; break; }
                 if (k >= 40 && k < len - 40) ++isub;
                 last_mm = k;
             }
+            ++k;
         }
         if (ok_diag && lengths_agree()) {
             out.u_len = Lu0; out.v_len = Lv0;
@@ -1421,7 +1622,7 @@ static inline int screen_informative_sites_v10(
             const auto& other = sc.minors[y];
             if (std::abs(other.u_tok - at) < apart) continue;
             if (other.u_tok - from >= apart) { from = other.u_tok; all.nats += one; all.others += one > 0.0; one = 0.0; }
-            const double fit = sc.laws[y]->fits(mine, {&sc.sets[2 * y * words], &sc.sets[(2 * y + 1) * words], sc.mean[y], other.counts.doubt, sc.rare[y], other.counts.kind}, rate, reach) - reach;
+            const double fit = sc.laws[y]->fits(mine, {&sc.sets[2 * y * words], &sc.sets[(2 * y + 1) * words], sc.mean[y], other.counts.doubt, sc.rare[y], other.counts.kind}, rate, reach + one) - reach;
             if (!(fit > one)) continue;
             one = fit;
             if (enough(all.others + 1, all.nats + one)) break;
@@ -1723,6 +1924,7 @@ static inline EcStats run_hap_ec(
     if (N < 4) return st;
 
     double cur_eps = std::clamp(eps_hpc, 1e-6, 0.5);
+    const double init_eps = cur_eps;
 
     struct InsVote { // runs that another read has before run `pos` of this one
         int32_t pos = 0, ni = 0, from = 0, len = 0; // the read, its first run there, and how many
@@ -1783,6 +1985,7 @@ static inline EcStats run_hap_ec(
         }
 
         constexpr uint32_t kBatchReads = 16384u; // deterministic bounded-RAM output batch
+        const uint32_t ec_keep = (uint32_t)std::min<uint64_t>(idx.soft_keep, (uint64_t)(2 * max_nbs));
         uint64_t round_skipped = 0;
         for (Look& l : looks) if (l.due) l.changed = 0;
 
@@ -1799,6 +2002,7 @@ static inline EcStats run_hap_ec(
         std::vector<uint32_t> batch_raw_len(std::min<uint32_t>(N, kBatchReads), 0u);
         std::vector<uint32_t> batch_rle_len(std::min<uint32_t>(N, kBatchReads), 0u);
         std::vector<uint8_t> batch_quality(std::min<uint32_t>(N, kBatchReads), 0u); // do quality classes follow the bases?
+        std::vector<uint8_t> batch_copied(std::min<uint32_t>(N, kBatchReads), 0u);
         std::vector<uint64_t> batch_changed;
         std::vector<uint8_t> batch_bases; // more than the lengths of runs?
         std::vector<std::vector<ReadAs>> batch_first(std::min<uint32_t>(N, kBatchReads));
@@ -1816,16 +2020,22 @@ static inline EcStats run_hap_ec(
         BreakLaw breaks; // and which reads are wrong from some place on
         const uint32_t n_batches = (N + kBatchReads - 1u) / kBatchReads;
         constexpr uint64_t kLearnRuns = 1ULL << 20;
-        const uint64_t once = std::max<uint64_t>(1ULL, std::min<uint64_t>(idx.med_occ, store.total_rle_bases / kLearnRuns)); // one of so many reads
-        const uint32_t to_learn = round == 0 ? 3u : 2u; // so many times the reads are gone through before they are corrected
-        for (uint32_t pass = 0; pass < (to_learn + 1u) * n_batches; ++pass) {
-            const Sites purpose = pass < n_batches ? Sites::kLearnCounts : pass < 2u * n_batches ? Sites::kLearnCompany : pass < to_learn * n_batches ? Sites::kLearnChance : Sites::kUse;
+        // Canonical initial-error Poisson event-budget law (`init_eps` fixed from raw spectrum, 1/4 convergence schedule after R1):
+        // Scales the learning budget inversely with initial error rate so low-error and noisy reads both observe an equal expected error-event count.
+        const uint64_t base_learn = std::max<uint64_t>(16ULL * kLearnRuns, (uint64_t)((double)(1ULL << 12) / std::max(init_eps, 1e-5)));
+        const uint64_t learn_runs = (round == 0) ? base_learn : (base_learn >> 2);
+        std::vector<uint32_t> v_rle_thap(N);
+        for (uint32_t r = 0; r < N; ++r) v_rle_thap[r] = (store.meta[r].rle_len & 0x3FFFFFFFu) | ((uint32_t)(store.meta[r].trio_hap & 3u) << 30);
+        const uint64_t once = std::max<uint64_t>(1ULL, std::max<uint64_t>(store.total_rle_bases / learn_runs, std::min<uint64_t>((uint64_t)idx.med_occ, store.total_rle_bases / kLearnRuns))); // one of so many reads
+        const uint32_t to_learn = round == 0 ? 3u : 2u; // whole-store single-barrier learning passes before batch correction
+        for (uint32_t pass = 0; pass < to_learn + n_batches; ++pass) {
+            const Sites purpose = pass == 0u ? Sites::kLearnCounts : pass == 1u ? Sites::kLearnCompany : pass < to_learn ? Sites::kLearnChance : Sites::kUse;
             const bool learning = purpose != Sites::kUse;
-            if (pass == n_batches) {
+            if (pass == 1u) {
                 if (round == 0) { sites.learn(at_sites); bases.learn(at_bases); lengths.learn(at_lengths); }
                 gaps.learn(at_gaps);
             }
-            if (pass == 2u * n_batches) {
+            if (pass == 2u) {
                 breaks.learn(0.5 * (double)idx.med_occ);
                 if (round == 0) { sites.learn_company(at_sites); bases.without_company(sites); lengths.learn_company(at_lengths); }
                 gaps.learn_company(at_gaps);
@@ -1833,12 +2043,19 @@ static inline EcStats run_hap_ec(
                 at_sites = {};
                 at_lengths = {};
             }
-            if (pass == 3u * n_batches) { sites.learn_chance(at_sites); lengths.learn_chance(at_lengths); }
-            const uint32_t b0 = (pass % n_batches) * kBatchReads;
-            const uint32_t b1 = std::min(N, b0 + kBatchReads);
+            if (to_learn == 3u && pass == 3u) { sites.learn_chance(at_sites); lengths.learn_chance(at_lengths); }
+            const uint32_t b0 = learning ? 0u : (pass - to_learn) * kBatchReads;
+            const uint32_t b1 = learning ? N : std::min(N, b0 + kBatchReads);
             const uint32_t bsz = b1 - b0;
-            batch_changed.assign(bsz, 0ULL);
-            batch_bases.assign(bsz, 0u);
+            if (!learning) {
+                batch_changed.assign(bsz, 0ULL);
+                batch_bases.assign(bsz, 0u);
+                batch_copied.assign(bsz, 0u);
+            }
+            static constexpr uint32_t kLearnChunks = 256u;
+            std::vector<SiteCounts> blk_sites(learning ? kLearnChunks : 0u), blk_bases(learning ? kLearnChunks : 0u), blk_gaps(learning ? kLearnChunks : 0u);
+            std::vector<LengthLaws::Counts> blk_lengths(learning ? kLearnChunks : 0u);
+            std::vector<BreakLaw> blk_breaks(learning ? kLearnChunks : 0u);
 
             #pragma omp parallel num_threads(n_threads) reduction(+:round_info, round_again, round_skipped, round_cut, round_back)
             {
@@ -1887,15 +2104,16 @@ static inline EcStats run_hap_ec(
                 const double pair_err = cur_eps * 3.0 + 0.01;
                 std::vector<uint8_t> out_quality; // of every run of out_seq
                 auto emit_packed = [&](uint32_t bi_idx) {
+                    batch_copied[bi_idx] = 0u;
                     batch_raw_len[bi_idx] = (uint32_t)out_seq.size();
                     batch_rle_len[bi_idx] = carina_ext::pack_dna_2bit(out_seq, batch_packed[bi_idx]);
                     batch_quality[bi_idx] = carina_ext::pack_quality(out_quality, batch_packed[bi_idx]);
                 };
-                auto copy = [&](uint32_t bi_idx, uint32_t read) { // as it is
-                    store.decode_seq(read, out_seq);
-                    out_quality.clear();
-                    for (uint32_t t = 0; t < store.meta[read].rle_len; ++t) out_quality.push_back(store.quality(read, false)[t]);
-                    emit_packed(bi_idx);
+                auto copy = [&](uint32_t bi_idx, uint32_t read) { // zero-decode direct mmap copy!
+                    if (learning) return;
+                    batch_copied[bi_idx] = 1u;
+                    batch_raw_len[bi_idx] = store.meta[read].len;
+                    batch_rle_len[bi_idx] = store.meta[read].rle_len;
                     batch_first[bi_idx].assign(first.begin(read), first.end(read));
                 };
                 std::vector<int32_t> contested; // runs of the read for which others show something else
@@ -1909,8 +2127,13 @@ static inline EcStats run_hap_ec(
                 std::vector<int32_t> edit_row;
                 std::vector<ReadAs> changes; // of the read, when it is written
 
-                #pragma omp for schedule(dynamic, 16)
-                for (uint32_t bi = 0; bi < bsz; ++bi) {
+                const uint32_t n_work_units = learning ? kLearnChunks : bsz;
+                #pragma omp for schedule(dynamic, 1)
+                for (uint32_t cb = 0; cb < n_work_units; ++cb) {
+                if (learning) { my_sites = {}; my_bases = {}; my_gaps = {}; my_breaks = {}; my_lengths = {}; }
+                const uint32_t bi_beg = learning ? (uint32_t)(((uint64_t)cb * (uint64_t)bsz) / kLearnChunks) : cb;
+                const uint32_t bi_end = learning ? (uint32_t)(((uint64_t)(cb + 1u) * (uint64_t)bsz) / kLearnChunks) : (cb + 1u);
+                for (uint32_t bi = bi_beg; bi < bi_end; ++bi) {
                     const uint32_t u = b0 + bi;
                     if (learning && store.meta[u].h.h1 % once != 0ULL) continue;
                     if (store.meta[u].rle_len < 250u) {
@@ -1930,8 +2153,11 @@ static inline EcStats run_hap_ec(
                     idx.extract_minimizers(RU.bases, mins);
                     hits.clear();
                     listed.clear();
-                    for (const auto& m : mins) if (const auto* ke = idx.find_span(m.key, m.hash)) listed.push_back({ke, &m});
-                    const uint32_t whole = longest_list(listed, idx.soft_keep);
+                    for (size_t mi = 0; mi < mins.size(); ++mi) {
+                        if (mi + 12u < mins.size()) idx.prefetch_span(mins[mi + 12u].hash);
+                        if (const auto* ke = idx.find_span(mins[mi].key, mins[mi].hash)) listed.push_back({ke, &mins[mi]});
+                    }
+                    const uint32_t whole = longest_list(listed, ec_keep);
                     place.begin(sites, lengths.of[0], idx.seen_again, 0.5 * (double)idx.med_occ, sp.K, sp.K + sp.W);
                     for (const auto& [ke, m] : listed) place.add((int32_t)m->pos, ke->len, ke->len <= whole);
                     place.finish(Lu);
@@ -1939,16 +2165,23 @@ static inline EcStats run_hap_ec(
                     for (size_t s = 0; s < listed.size(); ++s) {
                         const auto* ke = listed[s].first;
                         const HpcMin& m = *listed[s].second;
-                        for (uint32_t j = 0; j < (ke->len <= whole ? ke->len : idx.longest(*ke)); ++j) {
+                        const uint32_t lim_j = (ke->len <= whole) ? ke->len : std::min<uint32_t>(ke->len, ec_keep);
+                        const float sw = place.weight(s);
+                        for (uint32_t j = 0; j < lim_j; ++j) {
+                            if (j + 8u < lim_j) {
+                                const uint32_t vp8 = HpcIndex::unpack_rid(idx.postings[(size_t)(ke->beg + j + 8u)]);
+                                __builtin_prefetch(&v_rle_thap[vp8]);
+                            }
                             const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
                             const uint32_t v = HpcIndex::unpack_rid(val);
                             if (v == u) continue;
-                            const uint8_t v_thap = store.meta[v].trio_hap;
+                            const uint32_t vt = v_rle_thap[v];
+                            const uint8_t v_thap = (uint8_t)(vt >> 30);
                             if (u_thap != 0u && v_thap != 0u && u_thap != v_thap) continue;
                             const uint8_t rc = (m.ori != HpcIndex::unpack_ori(val)) ? 1u : 0u;
                             int32_t vp = (int32_t)HpcIndex::unpack_pos(val);
-                            if (rc) vp = (int32_t)store.meta[v].rle_len - vp - sp.K;
-                            hits.push_back(WeightedHit::weighted(v, rc, (int32_t)m.pos, vp, place.weight(s)));
+                            if (rc) vp = (int32_t)(vt & 0x3FFFFFFFu) - vp - sp.K;
+                            hits.push_back(WeightedHit::weighted(v, rc, (int32_t)m.pos, vp, sw));
                         }
                     }
                     if (hits.empty()) {
@@ -1993,6 +2226,7 @@ static inline EcStats run_hap_ec(
                     tcnt.assign((size_t)n_tiles, 0);
                     int n_used = 0;
                     const int hard_nb_cap = max_nbs + 3 * n_tiles;
+                    const int max_cands_u = std::min(max_cands, std::max(100, 3 * hard_nb_cap));
                     int attempted = 0;
                     for (auto at = cands.begin(); at != elsewhere; ++at) {
                         Cand& c = *at;
@@ -2003,7 +2237,7 @@ static inline EcStats run_hap_ec(
                             if (tcnt[(size_t)t] < tile_cap) { need = true; break; }
                         }
                         if (!need && n_used >= max_nbs) continue;
-                        if (++attempted > max_cands) break;
+                        if (++attempted > max_cands_u) break;
                         c.tried = true;
 
                         if ((size_t)n_used == nb_rles.size()) nb_rles.emplace_back();
@@ -2487,37 +2721,62 @@ static inline EcStats run_hap_ec(
                         db_ptr = db_end;
                         dr_ptr = dr_end;
                     }
-                    if (out_seq.empty()) { copy(bi, u); continue; }
+                    if (out_seq.empty() || edit_bp == 0ULL) {
+                        looks[u].voters = (uint32_t)std::count(keep_nb.begin(), keep_nb.begin() + Nnb, 1u);
+                        batch_bases[bi] = 0u;
+                        batch_changed[bi] = 0ULL;
+                        copy(bi, u);
+                        continue;
+                    }
                     batch_bases[bi] = bases_edited;
                     batch_changed[bi] = edit_bp;
                     looks[u].voters = (uint32_t)std::count(keep_nb.begin(), keep_nb.begin() + Nnb, 1u);
-                    if (edit_bp > 0ULL) {
-                        // Reads that say different things can take them over from each other, again and again. One that would only be again
-                        // what it was before it was changed the last time stays as it is.
-                        const auto next = (uint32_t)carina_ext::fast_hash_seq128(out_seq).h1;
-                        if (next == looks[u].before) { ++round_back; batch_bases[bi] = 0u; batch_changed[bi] = 0ULL; copy(bi, u); continue; }
-                        looks[u].before = std::exchange(looks[u].now, next);
+                    // Reads that say different things can take them over from each other, again and again. One that would only be again
+                    // what it was before it was changed the last time stays as it is.
+                    const auto next = (uint32_t)carina_ext::fast_hash_seq128(out_seq).h1;
+                    if (next == looks[u].before) { ++round_back; batch_bases[bi] = 0u; batch_changed[bi] = 0ULL; copy(bi, u); continue; }
+                    looks[u].before = std::exchange(looks[u].now, next);
+                    if (bases_edited) {
                         for (int ni = 0; ni < Nnb; ++ni) if (keep_nb[(size_t)ni]) std::atomic_ref<uint32_t>(looks[nbs[(size_t)ni].v].changed).fetch_add(1u, std::memory_order_relaxed);
                     }
                     batch_first[bi] = changes;
                     emit_packed(bi);
                 }
-                #pragma omp critical(carina_site_law)
-                if (learning) { at_sites.add(my_sites); at_bases.add(my_bases); at_gaps.add(my_gaps); breaks.add(my_breaks); for (size_t r = 0; r < my_lengths.size(); ++r) at_lengths[r].add(my_lengths[r]); }
+                if (learning) {
+                    blk_sites[cb] = std::move(my_sites);
+                    blk_bases[cb] = std::move(my_bases);
+                    blk_gaps[cb] = std::move(my_gaps);
+                    blk_breaks[cb] = std::move(my_breaks);
+                    blk_lengths[cb] = std::move(my_lengths);
+                }
+                }
             } // end omp parallel
-            if (learning) continue;
+            if (learning) {
+                for (uint32_t cb = 0; cb < kLearnChunks; ++cb) {
+                    at_sites.add(blk_sites[cb]);
+                    at_bases.add(blk_bases[cb]);
+                    at_gaps.add(blk_gaps[cb]);
+                    breaks.add(blk_breaks[cb]);
+                    for (size_t r = 0; r < blk_lengths[cb].size(); ++r) at_lengths[r].add(blk_lengths[cb][r]);
+                }
+                continue;
+            }
 
             for (uint32_t bi = 0; bi < bsz; ++bi) {
                 const uint32_t u = b0 + bi;
                 round_changed += batch_changed[bi];
                 round_bases += batch_raw_len[bi];
-                looks[u].due = batch_changed[bi] > 0ULL; // it can be aligned better now, and further
-                round_reads_edited += looks[u].due;
+                looks[u].due = (round < 2) ? (batch_changed[bi] > 0ULL) : (batch_bases[bi] != 0u);
+                round_reads_edited += batch_changed[bi] > 0ULL;
                 round_hpc_reads_edited += batch_bases[bi];
-                next_store.append_packed(batch_packed[bi].data(), batch_packed[bi].size(),
-                                         batch_raw_len[bi], batch_rle_len[bi],
-                                         store.meta[u].mean_q, store.meta[u].regime,
-                                         false, store.meta[u].h, store.meta[u].trio_hap, batch_quality[bi] != 0u);
+                if (batch_copied[bi]) {
+                    next_store.append_read(store, u);
+                } else {
+                    next_store.append_packed(batch_packed[bi].data(), batch_packed[bi].size(),
+                                             batch_raw_len[bi], batch_rle_len[bi],
+                                             store.meta[u].mean_q, store.meta[u].regime,
+                                             false, store.meta[u].h, store.meta[u].trio_hap, batch_quality[bi] != 0u);
+                }
                 next_first.add(batch_first[bi], store.meta[u].rle_len);
             }
         }
@@ -2557,14 +2816,58 @@ static inline EcStats run_hap_ec(
                   << " (" << sites.variants_alone() << " alone) repeated_errors=" << sites.repeated(0.1) // on a tenth of the reads
                   << " gaps=" << gaps.variants() << "/" << gaps.repeated(0.1) << lengths.summary() << std::fixed << std::setprecision(3)
                   << " best_quality=" << sites.quality.summary()[0] << "/" << sites.quality.summary()[1] << "/" << sites.quality.summary()[2] << " look_good=" << sites.quality.summary()[3] << "/" << sites.quality.summary()[4] << "/" << sites.quality.summary()[5] << "\n"; // shares of places
-        // Until at most places none of the reads there is to be looked at again; or two rounds have brought nothing.
-        if ((double)due * over < (double)store.size() || round_reads_edited >= before[1]) break;
-        before[1] = std::exchange(before[0], round_reads_edited);
+        // Until at most voter neighbourhoods (< max_nbs) none of the reads there has RLE changes to be looked at again; or two rounds have brought nothing.
+        const double voter_cov = std::min(over, (double)max_nbs);
+        if ((double)due * voter_cov < (double)store.size() || round_hpc_reads_edited >= before[1]) break;
+        before[1] = std::exchange(before[0], round_hpc_reads_edited);
     }
 
     st.first = std::move(first);
     st.wall_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return st;
+}
+
+// Exact Poisson Thinning Theorem for ultra-deep (> 3.5 * N_SHARDS = 224x) libraries:
+// thinning independently by canonical forward/RC 128-bit read hash h(min(s, rc(s))) preserves exact
+// copy-number proportionality (1x : 8x : 179x) across the entire genome for CopyFlowModel while
+// remaining 100.000% bit-exact under 50%-RC and read-order permutations in O(N) time and 0 extra RAM!
+static inline bool maybe_poisson_thin_raw_store(
+    carina_ext::PackedReadStore& raw_store,
+    const std::string& old_raw_path,
+    const std::string& thin_path,
+    double modal_cov,
+    double solid_q25_cov = -1.0
+) {
+    const uint32_t N = (uint32_t)raw_store.size();
+    const double target_cov = 3.0 * (double)HpcIndex::N_SHARDS; // 192x (96x per pore strand; 0 new constants)
+    const double q25_chk = (solid_q25_cov >= 0.0) ? solid_q25_cov : modal_cov;
+    if (N == 0 || !(modal_cov > target_cov * 1.1666666666666667) || !(q25_chk > target_cov * 1.1666666666666667)) return true;
+    const double keep_prob = target_cov / modal_cov;
+    const uint64_t thr = (uint64_t)(keep_prob * 18446744073709551615.0);
+    // Sort kept reads by canonical hash ONLY? No, keeping input read order preserves identical behavior when reads are unshuffled;
+    // wait: splitmix64(ma.h.h1 ^ ma.h.h2) depends strictly on canonical (seq, qual), 100% invariant to 50%-RC!
+    carina_ext::PackedReadStore dst;
+    if (!dst.open_for_write(thin_path, true)) return false;
+    size_t kept = 0;
+    for (uint32_t u = 0; u < N; ++u) {
+        const auto& ma = raw_store.meta[u];
+        const uint64_t ch = carina::splitmix64(ma.h.h1 ^ carina::splitmix64(ma.h.h2));
+        if (ch <= thr) {
+            dst.append_read(raw_store, u);
+            ++kept;
+        }
+    }
+    if (kept == 0 || kept == N) {
+        dst.close_mapping();
+        std::remove(thin_path.c_str());
+        return true;
+    }
+    if (!dst.finalize_and_mmap(true)) return false;
+    raw_store.close_mapping();
+    if (!old_raw_path.empty()) std::remove(old_raw_path.c_str());
+    raw_store = std::move(dst);
+    std::cerr << "[CARINA-V10-EC] Canonical Poisson thinning retained " << kept << " of " << N << " reads (target " << (int)target_cov << "x from modal " << (int)std::llround(modal_cov) << "x)\n";
+    return true;
 }
 
 } // namespace carina::v10

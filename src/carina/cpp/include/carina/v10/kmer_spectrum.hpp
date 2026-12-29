@@ -35,6 +35,7 @@ struct HpcSpectrum {
     uint64_t samp_uniq = 0;
     uint64_t modal_cov = 0;
     uint64_t valley_cov = 0;
+    uint64_t solid_q25_cov = 0;
     double f_err = 0.0;
     double emp_eps_hpc = 0.004;
     bool ok = false;
@@ -407,15 +408,24 @@ public:
             else since += nd;
             if (nd == 0ULL || risen(min_h, since, c - valley, out.samp_uniq)) break;
         }
-        uint64_t err_occ = 0;
+        uint64_t err_occ = 0, solid_uniq = 0;
         for (const auto& [c32, nd] : hist) {
-            if ((uint64_t)c32 > valley) break;
-            err_occ += nd * (uint64_t)c32;
+            if ((uint64_t)c32 <= valley) err_occ += nd * (uint64_t)c32;
+            else solid_uniq += nd;
+        }
+        uint64_t solid_q25 = mode_c, acc_solid = 0;
+        if (solid_uniq > 0ULL) {
+            for (const auto& [c32, nd] : hist) {
+                if ((uint64_t)c32 <= valley) continue;
+                acc_solid += nd;
+                if (acc_solid * 4ULL >= solid_uniq) { solid_q25 = (uint64_t)c32; break; }
+            }
         }
         const double f_err = (double)err_occ / (double)tot_occ;
         const double eps_raw = -std::log(std::max(1e-9, 1.0 - f_err)) / (double)kSpecK;
         out.modal_cov = mode_c;
         out.valley_cov = valley;
+        out.solid_q25_cov = solid_q25;
         out.f_err = f_err;
         out.emp_eps_hpc = std::clamp(eps_raw, kMinEpsHpc, kMaxEpsHpc);
         return out;

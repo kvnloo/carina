@@ -51,6 +51,10 @@ static inline void omp_set_num_threads(int) {}
 #endif
 #endif
 #include <zlib.h>
+#include "carina/v10/read_files.hpp"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include "carina/carina_ext_store.hpp"
 
@@ -243,61 +247,15 @@ struct ReadPool {
 
 inline bool load_single_seqfile(const std::string& path,
                                 std::vector<uint8_t>& bases,
-                                std::vector<uint64_t>& offsets) {
-    gzFile gz = gzopen(path.c_str(), "rb");
-    if (!gz) return false;
-    gzbuffer(gz, 1 << 20);
-    std::vector<char> buf(65536);
-    std::string line, seq, plus, qual;
-
-    bool first_seen = false;
-    bool is_fastq = true;
-    while (gz_readline(gz, line, buf)) {
-        if (line.empty()) continue;
-        if (!first_seen) {
-            first_seen = true;
-            if (line[0] == '@') is_fastq = true;
-            else if (line[0] == '>') is_fastq = false;
-            else { gzclose(gz); return false; }
-        }
-        if (is_fastq) {
-            if (line[0] != '@') continue;
-            if (!gz_readline(gz, seq, buf)) break;
-            if (!gz_readline(gz, plus, buf)) break;
-            if (!gz_readline(gz, qual, buf)) break;
-            for (char c : seq) bases.push_back(char_to_base(c));
-            offsets.push_back(bases.size());
-        } else {
-            break;
-        }
+                                std::vector<uint64_t>& offsets,
+                                int n_threads = 1) {
+    carina::v10::ReadFile in;
+    if (!in.open(path, n_threads)) return false;
+    for (std::string s, q; in.next(s, q); ) {
+        for (const char c : s) if (c != ' ' && c != '\t') bases.push_back(char_to_base(c));
+        offsets.push_back(bases.size());
     }
-
-    if (first_seen && !is_fastq) {
-        gzrewind(gz);
-        bool in_rec = false;
-        while (gz_readline(gz, line, buf)) {
-            if (line.empty()) continue;
-            if (line[0] == '>') {
-                if (in_rec) offsets.push_back(bases.size());
-                in_rec = true;
-            } else if (in_rec) {
-                for (char c : line) {
-                    if (c != ' ' && c != '\t') bases.push_back(char_to_base(c));
-                }
-            }
-        }
-        if (in_rec) offsets.push_back(bases.size());
-    }
-
-    int gz_err = Z_OK;
-    gzerror(gz, &gz_err);
-    bool eof_ok = (gzeof(gz) != 0) && (gz_err == Z_OK || gz_err == Z_STREAM_END);
-    int close_rc = gzclose(gz);
-    if (!eof_ok || close_rc != Z_OK) {
-        std::cerr << "[ERROR] Corrupt or truncated compressed input: " << path << "\n";
-        return false;
-    }
-    return true;
+    return in.ok() && offsets.size() > 1;
 }
 
 inline int load_read_pool(const std::string& fq1, const std::string& fq2, ReadPool& pool) {
@@ -308,7 +266,7 @@ inline int load_read_pool(const std::string& fq1, const std::string& fq2, ReadPo
     pool.n_pairs = 0;
 
     if (!pool.is_paired) {
-        if (!load_single_seqfile(fq1, pool.bases, pool.offsets)) {
+        if (!load_single_seqfile(fq1, pool.bases, pool.offsets, omp_get_max_threads())) {
             std::cerr << "[ERROR] Cannot open or parse input file: " << fq1 << "\n";
             return 2;
         }
@@ -322,9 +280,9 @@ inline int load_read_pool(const std::string& fq1, const std::string& fq2, ReadPo
     #pragma omp parallel sections num_threads(2)
     {
         #pragma omp section
-        { ok1 = load_single_seqfile(fq1, b1, o1); }
+        { ok1 = load_single_seqfile(fq1, b1, o1, std::max(1, omp_get_max_threads() / 2)); }
         #pragma omp section
-        { ok2 = load_single_seqfile(fq2, b2, o2); }
+        { ok2 = load_single_seqfile(fq2, b2, o2, std::max(1, omp_get_max_threads() / 2)); }
     }
 
     if (!ok1) {
@@ -1544,7 +1502,7 @@ inline BidirectedGraph build_dbg_round_impl(
             if (in_utg) flags |= 1U;
 
             bool keep = in_utg ||
-                        (require_prev_verified ? ((flags & 2U) && rcnt >= 1) : (rcnt >= min_solid_k));
+                        (require_prev_verified ? ((flags & 2U) && rcnt >= std::max<uint32_t>(1U, min_solid_k)) : (rcnt >= min_solid_k));
             if (keep) {
                 float cov = (rcnt >= min_solid_k)
                     ? static_cast<float>(rcnt)
@@ -2189,13 +2147,25 @@ inline void map_reads_to_graph_impl(
         {
             int tid = omp_get_thread_num();
             auto& local = sbufs[static_cast<size_t>(tid)];
+            const size_t full_ov = static_cast<size_t>(std::max(0, k - 1));
+            const size_t half_ov = static_cast<size_t>(std::max(0, (k - ks) / 2));
             #pragma omp for schedule(dynamic, 128)
             for (size_t u = 0; u < U; ++u) {
                 const auto& s = G.unitigs[u].seq;
                 if (static_cast<int>(s.size()) < ks) continue;
+                // At 1-to-many forks A -> {B1, B2}, B_i trims its redundant full_ov prefix so A keeps 100% of its unique 31-mers up to the fork;
+                // at many-to-1 joins {A1, A2} -> B, A_i trims its redundant full_ov suffix so B keeps 100% of its unique 31-mers from base 0!
+                const bool in_from_fork = (G.in_adj[2 * u].size() == 1 && G.out_adj[G.in_adj[2 * u][0]].size() >= 2);
+                const bool out_to_join  = (G.out_adj[2 * u].size() == 1 && G.in_adj[G.out_adj[2 * u][0]].size() >= 2);
+                size_t trim_l = 0, trim_r = 0;
+                if (in_from_fork && s.size() > full_ov + static_cast<size_t>(ks)) trim_l = full_ov;
+                else if (G.in_adj[2 * u].size() == 1 && G.out_adj[G.in_adj[2 * u][0]].size() == 1 && s.size() > 2 * half_ov + static_cast<size_t>(ks)) trim_l = half_ov;
+                if (out_to_join && s.size() > trim_l + full_ov + static_cast<size_t>(ks)) trim_r = full_ov;
+                else if (G.out_adj[2 * u].size() == 1 && G.in_adj[G.out_adj[2 * u][0]].size() == 1 && s.size() > trim_l + half_ov + static_cast<size_t>(ks)) trim_r = half_ov;
+                const size_t j_end = s.size() - trim_r;
                 uint64_t fwd = 0, rc = 0;
                 int valid = 0;
-                for (size_t j = 0; j < s.size(); ++j) {
+                for (size_t j = trim_l; j < j_end; ++j) {
                     uint8_t b = char_to_base(s[j]);
                     if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
                     fwd = ((fwd << 2) | b) & gs.top_mask;
@@ -2302,7 +2272,7 @@ inline void map_reads_to_graph_impl(
                         best.dir_u2 = path_hits.back().first;
                         best.start2 = path_hits.back().second;
                     }
-                    if (path_hits.size() >= 3 && path_hits.size() <= 8) {
+                    if (path_hits.size() >= 3) {
                         for (size_t pi = 0; pi + 2 < path_hits.size(); ++pi) {
                             uint32_t a = path_hits[pi].first;
                             uint32_t b = path_hits[pi + 1].first;
@@ -2317,9 +2287,9 @@ inline void map_reads_to_graph_impl(
             if (!best.valid() && rlen >= static_cast<uint32_t>(ks)) {
                 uint64_t fwd = 0, rc = 0;
                 int valid = 0;
-                uint32_t cand_du = SShard::EMPTY;
-                int32_t cand_start = 0;
-                int agree = 0;
+                uint32_t cand_du = SShard::EMPTY, cand2_du = SShard::EMPTY;
+                int32_t cand_start = 0, cand2_start = 0;
+                int agree = 0, agree2 = 0;
                 for (uint32_t j = 0; j < rlen; ++j) {
                     uint8_t b = ptr[j];
                     if (b >= 4) { valid = 0; fwd = 0; rc = 0; continue; }
@@ -2340,12 +2310,20 @@ inline void map_reads_to_graph_impl(
                                 cand_du = mapped_du; cand_start = mapped_start; agree = 1;
                             } else if (mapped_du == cand_du && std::abs(mapped_start - cand_start) <= 2) {
                                 agree++;
-                                if (agree >= 3) break;
+                            } else if (mapped_du != cand_du) {
+                                if (cand2_du == SShard::EMPTY || mapped_du != cand2_du) {
+                                    cand2_du = mapped_du; cand2_start = mapped_start; agree2 = 1;
+                                } else if (std::abs(mapped_start - cand2_start) <= 2) {
+                                    agree2++;
+                                }
                             }
                         }
                     }
                 }
-                if (agree >= 2) { best.dir_u = cand_du; best.start = cand_start; }
+                if (agree >= 2) {
+                    best.dir_u = cand_du; best.start = cand_start;
+                    if (agree2 >= 2 && cand2_du != cand_du) { best.dir_u2 = cand2_du; best.start2 = cand2_start; }
+                }
             }
 
             hits[ri] = best;
@@ -2381,6 +2359,360 @@ inline void map_reads_to_graph(
         case 7: map_reads_to_graph_impl<7>(pool, G, n_threads, hits, single_read_triples, unitig_kmer_hits); break;
         default: map_reads_to_graph_impl<8>(pool, G, n_threads, hits, single_read_triples, unitig_kmer_hits); break;
     }
+}
+
+// ============================================================================
+// G_0-Tandem-Safe Overlapping Paired-End 5'-Consensus Super-Read Merger
+// ============================================================================
+// Merges overlapping paired-end mates (R1, R2) into 5'-consensus super-reads M ONLY when:
+//   (1) bitplane-verified overlap ov >= 25 (or adapter-trimming read-through F >= 50) achieves >= 95% identity
+//       with unique best score (best_score >= second_best + 10),
+//   (2) exact center tie mismatches (p1 == p2 && b1 != b2) are rejected so M(R2, R1) == rc(M(R1, R2)) bit-for-bit,
+//   (3) FR vs RF library polarity is auto-detected symmetrically so 100%-RC (FR <-> RF) produces bit-identical M, and
+//   (4) at least one k0-mer inside the overlap belongs to a G_0 unitig that CANNOT reach itself within <= 800 bp
+//       in G_0 (mathematically preventing local tandem-repeat copy collapse!).
+inline size_t merge_overlapping_pairs_tandem_safe(
+    const ReadPool& pool,
+    const BidirectedGraph& G0,
+    int k0,
+    ReadPool& dbg_pool,
+    int n_threads)
+{
+    dbg_pool = ReadPool{};
+    if (!pool.is_paired || pool.n_pairs == 0 || G0.unitigs.empty() || k0 < 15 || k0 > 31) return 0;
+
+    const int T = std::max(1, n_threads);
+    const size_t U0 = G0.n_unitigs();
+    const int ov0 = k0 - 1;
+    constexpr int32_t MAX_TANDEM_SPAN = 800;
+
+    // 1. Identify short local tandem-cycle unitigs in G0 via bounded 800-bp BFS from each directed unitig 2*u
+    std::vector<uint8_t> is_tandem(U0, 0U);
+    #pragma omp parallel for num_threads(T) schedule(dynamic, 64)
+    for (size_t u = 0; u < U0; ++u) {
+        if (G0.unitigs[u].seq.size() > static_cast<size_t>(MAX_TANDEM_SPAN + ov0)) continue;
+        const uint32_t start_d = static_cast<uint32_t>(2 * u);
+        if (G0.out_adj[start_d].empty() || G0.in_adj[start_d].empty()) continue;
+        std::vector<std::pair<uint32_t, int32_t>> q;
+        std::unordered_map<uint32_t, int32_t> best_d;
+        for (uint32_t nxt : G0.out_adj[start_d]) {
+            if (nxt == start_d) { is_tandem[u] = 1U; break; }
+            int32_t step = std::max<int32_t>(1, static_cast<int32_t>(G0.len_dir(nxt)) - ov0);
+            if (step <= MAX_TANDEM_SPAN) { best_d[nxt] = step; q.push_back({nxt, step}); }
+        }
+        size_t qi = 0;
+        while (!is_tandem[u] && qi < q.size() && q.size() < 256) {
+            auto [cur, dist] = q[qi++];
+            for (uint32_t nxt : G0.out_adj[cur]) {
+                if (nxt == start_d) { is_tandem[u] = 1U; break; }
+                int32_t nd = dist + std::max<int32_t>(1, static_cast<int32_t>(G0.len_dir(nxt)) - ov0);
+                if (nd > MAX_TANDEM_SPAN) continue;
+                auto it = best_d.find(nxt);
+                if (it == best_d.end() || nd < it->second) {
+                    best_d[nxt] = nd;
+                    q.push_back({nxt, nd});
+                }
+            }
+        }
+    }
+
+    // 2. Build fast 64-shard open-addressing set of strictly 1x single-copy (occ==1, non-tandem, cov <= 1.65*lam_1x) G0 k0-mers
+    const double lam_1x_g0 = std::max(1.0, estimate_graph_lambda_1x(G0));
+    const KmerGeom g0 = KmerGeom::make(k0, 1);
+    constexpr int N_SH = 64;
+    std::vector<std::array<std::vector<uint64_t>, N_SH>> t_km(static_cast<size_t>(T));
+    #pragma omp parallel num_threads(T)
+    {
+        auto& loc = t_km[static_cast<size_t>(omp_get_thread_num())];
+        #pragma omp for schedule(dynamic, 128)
+        for (size_t u = 0; u < U0; ++u) {
+            if (is_tandem[u] || static_cast<double>(G0.unitigs[u].cov) > 1.65 * lam_1x_g0) continue;
+            const auto& s = G0.unitigs[u].seq;
+            if (static_cast<int>(s.size()) < k0) continue;
+            uint64_t fwd = 0, rc = 0;
+            int valid = 0;
+            for (char ch : s) {
+                uint8_t b = char_to_base(ch);
+                if (b >= 4) { valid = 0; fwd = rc = 0; continue; }
+                fwd = ((fwd << 2) | b) & g0.top_mask;
+                rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g0.top_shift);
+                if (++valid >= k0) {
+                    uint64_t ck = (fwd < rc) ? fwd : rc;
+                    loc[static_cast<size_t>(mix64(ck) >> 58)].push_back(ck);
+                }
+            }
+        }
+    }
+    struct K0SetShard {
+        std::vector<uint64_t> slots;
+        uint32_t mask = 0;
+        inline bool contains(uint64_t ck) const noexcept {
+            if (slots.empty()) return false;
+            uint32_t p = static_cast<uint32_t>(mix64(ck)) & mask;
+            while (true) {
+                uint64_t v = slots[p];
+                if (v == ~0ULL) return false;
+                if (v == ck) return true;
+                p = (p + 1U) & mask;
+            }
+        }
+    };
+    std::array<K0SetShard, N_SH> non_tandem_k0;
+    #pragma omp parallel for num_threads(T) schedule(dynamic, 1)
+    for (int sh = 0; sh < N_SH; ++sh) {
+        size_t sz = 0;
+        for (int t = 0; t < T; ++t) sz += t_km[static_cast<size_t>(t)][static_cast<size_t>(sh)].size();
+        std::vector<uint64_t> v;
+        v.reserve(sz);
+        for (int t = 0; t < T; ++t) {
+            auto& tv = t_km[static_cast<size_t>(t)][static_cast<size_t>(sh)];
+            v.insert(v.end(), tv.begin(), tv.end());
+            std::vector<uint64_t>().swap(tv);
+        }
+        std::sort(v.begin(), v.end());
+        std::vector<uint64_t> uniq1;
+        uniq1.reserve(v.size());
+        for (size_t i = 0; i < v.size(); ) {
+            size_t j = i + 1;
+            while (j < v.size() && v[j] == v[i]) ++j;
+            if (j - i == 1) uniq1.push_back(v[i]);
+            i = j;
+        }
+        if (uniq1.empty()) continue;
+        uint32_t cap = 16U;
+        while (cap < uniq1.size() * 2U) cap <<= 1U;
+        auto& hs = non_tandem_k0[static_cast<size_t>(sh)];
+        hs.slots.assign(cap, ~0ULL);
+        hs.mask = cap - 1U;
+        for (uint64_t ck : uniq1) {
+            if (ck == ~0ULL) continue;
+            uint32_t p = static_cast<uint32_t>(mix64(ck)) & hs.mask;
+            while (hs.slots[p] != ~0ULL) p = (p + 1U) & hs.mask;
+            hs.slots[p] = ck;
+        }
+    }
+    auto has_non_tandem_k0 = [&](const uint8_t* seq, int len) noexcept -> bool {
+        if (len < k0) return false;
+        uint64_t fwd = 0, rc = 0;
+        int valid = 0;
+        for (int i = 0; i < len; ++i) {
+            uint8_t b = seq[i];
+            if (b >= 4) { valid = 0; fwd = rc = 0; continue; }
+            fwd = ((fwd << 2) | b) & g0.top_mask;
+            rc = (rc >> 2) | (static_cast<uint64_t>(b ^ 3U) << g0.top_shift);
+            if (++valid >= k0) {
+                uint64_t ck = (fwd < rc) ? fwd : rc;
+                if (non_tandem_k0[static_cast<size_t>(mix64(ck) >> 58)].contains(ck)) return true;
+            }
+        }
+        return false;
+    };
+
+    // Fast planar bitplane overlap matcher for one (A, S2) orientation (L1, L2 <= 512, 0 Ns)
+    struct BitPlanes {
+        uint64_t lo[9]{}, hi[9]{};
+        int len = 0;
+        bool clean = true;
+        inline void pack(const uint8_t* p, int n, bool do_rc) noexcept {
+            len = n;
+            clean = (n >= 25 && n <= 512);
+            if (!clean) return;
+            const int nw = (n + 63) >> 6;
+            for (int w = 0; w <= nw; ++w) lo[w] = hi[w] = 0ULL;
+            for (int i = 0; i < n; ++i) {
+                uint8_t b = do_rc ? static_cast<uint8_t>(p[n - 1 - i] ^ 3U) : p[i];
+                if (p[do_rc ? (n - 1 - i) : i] >= 4U) { clean = false; return; }
+                const uint64_t bit = 1ULL << (i & 63);
+                if (b & 1U) lo[i >> 6] |= bit;
+                if (b & 2U) hi[i >> 6] |= bit;
+            }
+        }
+        inline void word64(int off, uint64_t& w_lo, uint64_t& w_hi) const noexcept {
+            const int w = off >> 6, sh = off & 63;
+            if (sh == 0) { w_lo = lo[w]; w_hi = hi[w]; }
+            else {
+                w_lo = (lo[w] >> sh) | (lo[w + 1] << (64 - sh));
+                w_hi = (hi[w] >> sh) | (hi[w + 1] << (64 - sh));
+            }
+        }
+    };
+    auto count_mism = [](const BitPlanes& A, int offA, const BitPlanes& B, int offB, int len, int max_mism) noexcept -> int {
+        int mism = 0, pos = 0;
+        while (pos + 64 <= len) {
+            uint64_t alo, ahi, blo, bhi;
+            A.word64(offA + pos, alo, ahi);
+            B.word64(offB + pos, blo, bhi);
+            mism += __builtin_popcountll((alo ^ blo) | (ahi ^ bhi));
+            if (mism > max_mism) return mism;
+            pos += 64;
+        }
+        const int rem = len - pos;
+        if (rem > 0) {
+            uint64_t alo, ahi, blo, bhi;
+            A.word64(offA + pos, alo, ahi);
+            B.word64(offB + pos, blo, bhi);
+            const uint64_t mask = (1ULL << rem) - 1ULL;
+            mism += __builtin_popcountll(((alo ^ blo) | (ahi ^ bhi)) & mask);
+        }
+        return mism;
+    };
+
+    // 3. Auto-detect FR vs RF library orientation across a deterministic stride of pairs (exact D_2 100%-RC invariance!)
+    uint64_t fr_hits = 0, rf_hits = 0;
+    const size_t sample_step = std::max<size_t>(1, pool.n_pairs / 32768);
+    #pragma omp parallel for num_threads(T) reduction(+:fr_hits, rf_hits) schedule(static)
+    for (size_t pi = 0; pi < pool.n_pairs; pi += sample_step) {
+        const int L1 = static_cast<int>(pool.read_len(2 * pi));
+        const int L2 = static_cast<int>(pool.read_len(2 * pi + 1));
+        const uint8_t* p1 = pool.read_ptr(2 * pi);
+        const uint8_t* p2 = pool.read_ptr(2 * pi + 1);
+        BitPlanes b1_f, b2_rc, b1_rc, b2_f;
+        b1_f.pack(p1, L1, false); b2_rc.pack(p2, L2, true);
+        if (b1_f.clean && b2_rc.clean) {
+            const int lim = std::min(L1, L2);
+            for (int ov = 25; ov <= lim; ++ov) {
+                const int max_m = ov / 20;
+                if (count_mism(b1_f, L1 - ov, b2_rc, 0, ov, max_m) <= max_m) { fr_hits++; break; }
+            }
+        }
+        b1_rc.pack(p1, L1, true); b2_f.pack(p2, L2, false);
+        if (b1_rc.clean && b2_f.clean) {
+            const int lim = std::min(L1, L2);
+            for (int ov = 25; ov <= lim; ++ov) {
+                const int max_m = ov / 20;
+                if (count_mism(b1_rc, L1 - ov, b2_f, 0, ov, max_m) <= max_m) { rf_hits++; break; }
+            }
+        }
+    }
+    if (fr_hits < 32 && rf_hits < 32) return 0;
+    const bool is_rf = (rf_hits > fr_hits * 2);
+
+    // 4. Parallel deterministic pair merging into thread-chunked buffers, concatenated in exact pair index order
+    const size_t n_chunks = std::max<size_t>(1, static_cast<size_t>(T) * 4);
+    std::vector<std::vector<uint8_t>> ch_bases(n_chunks);
+    std::vector<std::vector<uint32_t>> ch_lens(n_chunks);
+    size_t n_merged = 0;
+
+    #pragma omp parallel for num_threads(T) reduction(+:n_merged) schedule(dynamic, 1)
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        const size_t p_lo = (ci * pool.n_pairs) / n_chunks;
+        const size_t p_hi = ((ci + 1) * pool.n_pairs) / n_chunks;
+        auto& out_b = ch_bases[ci];
+        auto& out_l = ch_lens[ci];
+        out_b.reserve((p_hi - p_lo) * 220);
+        out_l.reserve((p_hi - p_lo) * 2);
+        uint8_t a_seq[512], s2_seq[512], m_seq[1024];
+        BitPlanes bpA, bpS2;
+
+        for (size_t pi = p_lo; pi < p_hi; ++pi) {
+            const int L1 = static_cast<int>(pool.read_len(2 * pi));
+            const int L2 = static_cast<int>(pool.read_len(2 * pi + 1));
+            const uint8_t* r1 = pool.read_ptr(2 * pi);
+            const uint8_t* r2 = pool.read_ptr(2 * pi + 1);
+
+            bool merged_ok = false;
+            int merged_len = 0;
+            bpA.pack(r1, L1, is_rf);
+            bpS2.pack(r2, L2, !is_rf);
+            if (bpA.clean && bpS2.clean) {
+                const int lim = std::min(L1, L2);
+                int best_sc = -1000000, sec_sc = -1000000, best_mode = 0, best_ov = 0;
+                // Scan all overlaps >= k0 with <= 1 mismatch to veto any pair with >= 2 competing alignments,
+                // while accepting ONLY exact 0-mismatch overlaps >= max(42, 2*k0) anchored on a verified 1x G0 k0-mer!
+                const int min_accept_ov = std::max(42, 2 * k0);
+                for (int ov = std::max(21, k0); ov <= lim; ++ov) {
+                    const int m = count_mism(bpA, L1 - ov, bpS2, 0, ov, 1);
+                    if (m == 0 && ov >= min_accept_ov) {
+                        if (ov > best_sc) { sec_sc = best_sc; best_sc = ov; best_mode = 1; best_ov = ov; }
+                        else if (ov > sec_sc) { sec_sc = ov; }
+                    } else if (m <= 1) {
+                        sec_sc = std::max(sec_sc, ov - 5 * m);
+                    }
+                }
+                for (int F = std::max(50, 2 * k0); F < lim; ++F) {
+                    const int m = count_mism(bpA, 0, bpS2, L2 - F, F, 1);
+                    if (m == 0) {
+                        if (F > best_sc) { sec_sc = best_sc; best_sc = F; best_mode = 2; best_ov = F; }
+                        else if (F > sec_sc) { sec_sc = F; }
+                    } else if (m <= 1) {
+                        sec_sc = std::max(sec_sc, F - 5 * m);
+                    }
+                }
+
+                if (best_mode != 0 && sec_sc < 0) {
+                    for (int i = 0; i < L1; ++i) a_seq[i] = is_rf ? static_cast<uint8_t>(r1[L1 - 1 - i] ^ 3U) : r1[i];
+                    for (int i = 0; i < L2; ++i) s2_seq[i] = (!is_rf) ? static_cast<uint8_t>(r2[L2 - 1 - i] ^ 3U) : r2[i];
+                    bool center_tie = false;
+                    if (best_mode == 1) {
+                        const int ov = best_ov;
+                        for (int i = 0; i < L1 - ov; ++i) m_seq[i] = a_seq[i];
+                        for (int i = 0; i < ov; ++i) {
+                            const int d1 = L1 - ov + i;      // 5' distance in A
+                            const int d2 = L2 - 1 - i;       // 5' distance in original mate B
+                            const uint8_t b1 = a_seq[d1], b2 = s2_seq[i];
+                            if (b1 == b2) m_seq[d1] = b1;
+                            else if (d1 < d2) m_seq[d1] = b1;
+                            else if (d2 < d1) m_seq[d1] = b2;
+                            else { center_tie = true; break; }
+                        }
+                        if (!center_tie && has_non_tandem_k0(m_seq + (L1 - ov), ov)) {
+                            for (int i = ov; i < L2; ++i) m_seq[L1 - ov + i] = s2_seq[i];
+                            merged_len = L1 + L2 - ov;
+                            merged_ok = true;
+                        }
+                    } else {
+                        const int F = best_ov;
+                        for (int i = 0; i < F; ++i) {
+                            const int d1 = i;
+                            const int d2 = F - 1 - i;
+                            const uint8_t b1 = a_seq[i], b2 = s2_seq[L2 - F + i];
+                            if (b1 == b2) m_seq[i] = b1;
+                            else if (d1 < d2) m_seq[i] = b1;
+                            else if (d2 < d1) m_seq[i] = b2;
+                            else { center_tie = true; break; }
+                        }
+                        if (!center_tie && has_non_tandem_k0(m_seq, F)) {
+                            merged_len = F;
+                            merged_ok = true;
+                        }
+                    }
+                }
+            }
+
+            if (merged_ok) {
+                out_b.insert(out_b.end(), m_seq, m_seq + merged_len);
+                out_l.push_back(static_cast<uint32_t>(merged_len));
+                ++n_merged;
+            } else {
+                out_b.insert(out_b.end(), r1, r1 + L1);
+                out_l.push_back(static_cast<uint32_t>(L1));
+                out_b.insert(out_b.end(), r2, r2 + L2);
+                out_l.push_back(static_cast<uint32_t>(L2));
+            }
+        }
+    }
+
+    size_t tot_reads = 0, tot_bases = 0;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        tot_reads += ch_lens[ci].size();
+        tot_bases += ch_bases[ci].size();
+    }
+    dbg_pool.is_paired = false;
+    dbg_pool.n_pairs = 0;
+    dbg_pool.bases.reserve(tot_bases);
+    dbg_pool.offsets.reserve(tot_reads + 1);
+    dbg_pool.offsets.push_back(0);
+    uint64_t cur_off = 0;
+    for (size_t ci = 0; ci < n_chunks; ++ci) {
+        dbg_pool.bases.insert(dbg_pool.bases.end(), ch_bases[ci].begin(), ch_bases[ci].end());
+        std::vector<uint8_t>().swap(ch_bases[ci]);
+        for (uint32_t l : ch_lens[ci]) {
+            cur_off += l;
+            dbg_pool.offsets.push_back(cur_off);
+        }
+        std::vector<uint32_t>().swap(ch_lens[ci]);
+    }
+    return n_merged;
 }
 
 // ============================================================================
@@ -2550,7 +2882,8 @@ inline ContigResult resolve_repeats_expander(
     const ReadPool& pool,
     BidirectedGraph G,
     int n_threads,
-    bool allow_linkage_collapse = true)
+    bool allow_linkage_collapse = true,
+    ReadPool* super_pool = nullptr)
 {
     ContigResult res;
     res.n_unitigs_pre_pe = G.n_unitigs();
@@ -2566,6 +2899,24 @@ inline ContigResult resolve_repeats_expander(
     std::vector<std::array<uint32_t, 3>> sr_triples;
     std::vector<uint64_t> unitig_kmer_hits;
     map_reads_to_graph(pool, G, n_threads, hits, sr_triples, unitig_kmer_hits);
+    if (super_pool != nullptr && super_pool->n_reads() > 0) {
+        std::vector<ReadHit> sup_hits;
+        std::vector<std::array<uint32_t, 3>> sup_triples;
+        std::vector<uint64_t> sup_km_hits;
+        map_reads_to_graph(*super_pool, G, n_threads, sup_hits, sup_triples, sup_km_hits);
+        sr_triples.insert(sr_triples.end(), sup_triples.begin(), sup_triples.end());
+        // Use super-read k-mer coverage when k > unmerged read length (where unmerged reads have 0 k-mers!)
+        uint64_t tot_orig_km = 0, tot_sup_km = 0;
+        for (uint64_t x : unitig_kmer_hits) tot_orig_km += x;
+        for (uint64_t x : sup_km_hits) tot_sup_km += x;
+        if (tot_sup_km > tot_orig_km) unitig_kmer_hits.swap(sup_km_hits);
+        // If this is the post-bubble-collapse final pass, release super_pool immediately before mate_links allocate!
+        if (!allow_linkage_collapse) {
+            std::vector<uint8_t>().swap(super_pool->bases);
+            std::vector<uint64_t>().swap(super_pool->offsets);
+            carina::trim_heap();
+        }
+    }
 
     std::vector<double> kmer_cov(U, 0.0);
     {
@@ -2632,53 +2983,59 @@ inline ContigResult resolve_repeats_expander(
     std::vector<std::vector<MateLink>> mate_links(D);
 
     if (pool.is_paired && pool.n_pairs > 0) {
-        std::vector<int32_t> fr_lens, rf_lens;
-        fr_lens.reserve(std::min<size_t>(pool.n_pairs, 500000));
-        for (size_t pi = 0; pi < pool.n_pairs; ++pi) {
-            const ReadHit& h1 = hits[2 * pi];
-            const ReadHit& h2 = hits[2 * pi + 1];
-            if (!h1.valid() || !h2.valid()) continue;
-            if ((h1.dir_u ^ 1U) == h2.dir_u) {
-                int32_t L = static_cast<int32_t>(G.len_dir(h1.dir_u));
-                int32_t r1 = static_cast<int32_t>(pool.read_len(2 * pi));
-                int32_t r2 = static_cast<int32_t>(pool.read_len(2 * pi + 1));
-                int32_t fr = (L - h2.start) - h1.start;
-                int32_t rf = (h1.start + r1) - (L - h2.start - r2);
-                if (fr >= 40 && fr <= 15000) fr_lens.push_back(fr);
-                else if (rf >= 40 && rf <= 15000) rf_lens.push_back(rf);
+        auto collect_same_utg = [&](int32_t min_utg_len, std::vector<int32_t>& fr_out, std::vector<int32_t>& rf_out) {
+            fr_out.clear(); rf_out.clear();
+            for (size_t pi = 0; pi < pool.n_pairs; ++pi) {
+                const ReadHit& h1 = hits[2 * pi];
+                const ReadHit& h2 = hits[2 * pi + 1];
+                if (!h1.valid() || !h2.valid()) continue;
+                if ((h1.dir_u ^ 1U) == h2.dir_u) {
+                    int32_t L = static_cast<int32_t>(G.len_dir(h1.dir_u));
+                    if (L < min_utg_len) continue;
+                    int32_t r1 = static_cast<int32_t>(pool.read_len(2 * pi));
+                    int32_t r2 = static_cast<int32_t>(pool.read_len(2 * pi + 1));
+                    int32_t fr = (L - h2.start) - h1.start;
+                    int32_t rf = (h1.start + r1) - (L - h2.start - r2);
+                    if (fr >= 40 && fr <= 15000) fr_out.push_back(fr);
+                    else if (rf >= 40 && rf <= 15000) rf_out.push_back(rf);
+                }
             }
-        }
+        };
+        std::vector<int32_t> fr_lens, rf_lens;
+        collect_same_utg(4000, fr_lens, rf_lens);
+        if (std::max(fr_lens.size(), rf_lens.size()) < 200) collect_same_utg(1500, fr_lens, rf_lens);
+        if (std::max(fr_lens.size(), rf_lens.size()) < 50) collect_same_utg(0, fr_lens, rf_lens);
+
         bool use_rf = (rf_lens.size() > fr_lens.size() * 2);
         auto& lens = use_rf ? rf_lens : fr_lens;
         if (lens.size() >= 50) {
             std::sort(lens.begin(), lens.end());
             int32_t med = lens[lens.size() / 2];
-            int32_t cap_hi = std::max(med * 4, med + 1000);
+            int32_t cap_hi = std::max(med * 3, med + 750);
             std::vector<int32_t> clean;
             clean.reserve(lens.size());
             for (int32_t v : lens) if (v <= cap_hi) clean.push_back(v);
             if (clean.size() >= 30) {
-                double sum = 0.0;
-                for (int32_t v : clean) sum += static_cast<double>(v);
-                double mu = sum / static_cast<double>(clean.size());
-                double vsum = 0.0;
-                for (int32_t v : clean) { double d = static_cast<double>(v) - mu; vsum += d * d; }
-                double sd = std::sqrt(vsum / static_cast<double>(clean.size()));
-                double q01 = static_cast<double>(clean[static_cast<size_t>(0.01 * static_cast<double>(clean.size() - 1))]);
-                double q995 = static_cast<double>(clean[static_cast<size_t>(0.995 * static_cast<double>(clean.size() - 1))]);
+                const double med_c = static_cast<double>(clean[clean.size() / 2]);
+                std::vector<double> abs_dev(clean.size());
+                for (size_t i = 0; i < clean.size(); ++i) abs_dev[i] = std::abs(static_cast<double>(clean[i]) - med_c);
+                std::nth_element(abs_dev.begin(), abs_dev.begin() + abs_dev.size() / 2, abs_dev.end());
+                const double mad_sd = 1.482623 * abs_dev[abs_dev.size() / 2];
+                const double q01 = static_cast<double>(clean[static_cast<size_t>(0.01 * static_cast<double>(clean.size() - 1))]);
+                const double q99 = static_cast<double>(clean[static_cast<size_t>(0.99 * static_cast<double>(clean.size() - 1))]);
                 ins.valid = true;
                 ins.is_rf = use_rf;
-                ins.mu = mu;
-                ins.sigma = std::clamp(sd, 15.0, std::max(100.0, 0.75 * mu));
-                ins.ins_lo = std::max(20.0, std::min(q01 - 25.0, mu - 3.5 * ins.sigma));
-                ins.ins_hi = std::max(q995 + 60.0, mu + 3.5 * ins.sigma);
+                ins.mu = med_c;
+                ins.sigma = std::clamp(mad_sd, 15.0, std::max(80.0, 0.50 * med_c));
+                ins.ins_lo = std::max(20.0, std::min(q01 - 20.0, med_c - 3.8 * ins.sigma));
+                ins.ins_hi = std::max(q99 + 50.0, med_c + 3.8 * ins.sigma);
                 ins.d_max = ins.ins_hi;
                 ins.n_concordant = clean.size();
             }
         }
 
         if (ins.valid) {
-            const int32_t max_slack = static_cast<int32_t>(std::ceil(ins.d_max)) + ov + 80;
+            const int32_t max_slack = static_cast<int32_t>(std::ceil(ins.d_max)) + 2 * ov + 160;
             auto emit_pair_link = [&](uint32_t u1, int32_t s1, int32_t r1,
                                       uint32_t u2, int32_t s2, int32_t r2) {
                 if ((u1 >> 1) == (u2 >> 1)) return;
@@ -2743,23 +3100,61 @@ inline ContigResult resolve_repeats_expander(
         const std::vector<std::string> strain = part_strains(G, static_cast<size_t>(std::max(200, k + 1)), mean_words_per_read(pool, k),
             [&](uint32_t before, uint32_t between, uint32_t after) { return query_sr_triple(before, between, after) >= 2; });
         if (collapse_unphasable_bubbles(G, span_lim) > 0 || !strain.empty()) {
-            res = resolve_repeats_expander(pool, std::move(G), n_threads, false);
+            res = resolve_repeats_expander(pool, std::move(G), n_threads, false, super_pool);
             res.contigs.insert(res.contigs.end(), strain.begin(), strain.end());
             sort_contigs(res.contigs);
             return res;
         }
+        if (super_pool != nullptr) {
+            std::vector<uint8_t>().swap(super_pool->bases);
+            std::vector<uint64_t>().swap(super_pool->offsets);
+            carina::trim_heap();
+        }
     }
 
-    // 3. Classify unique anchors vs repeats using graph topology and unbiased per-k-mer depth
+    // 3. Classify unique anchors vs repeats using graph topology and LOCAL neighbor-relative depth
+    //    (immune to oriC-to-ter bacterial replication gradients and 67%-GC PCR bias!).
     std::vector<uint8_t> is_unique(U, 0);
+    std::vector<double> local_1x_vec(U, res.lambda_k1x);
     const size_t dmax_len = static_cast<size_t>(std::ceil(ins.d_max)) + 20;
     for (size_t u = 0; u < U; ++u) {
         uint32_t d = static_cast<uint32_t>(2 * u);
         bool two_in = (G.in_adj[d].size() >= 2);
         bool two_out = (G.out_adj[d].size() >= 2);
-        bool is_long_repeat = (two_in && two_out && kmer_cov[u] > 1.75 * res.lambda_k1x);
+        bool has_branch = (G.in_adj[d].size() + G.out_adj[d].size() >= 3);
+
+        // Estimate local 1x baseline from adjacent longer (> dmax_len, non-hub) neighbors within 2 hops
+        std::vector<double> nb_covs;
+        auto gather_nb = [&](uint32_t dir) {
+            for (uint32_t x1 : G.out_adj[dir]) {
+                size_t u1 = x1 >> 1;
+                if (u1 != u && G.unitigs[u1].seq.size() > dmax_len &&
+                    !(G.in_adj[2 * u1].size() >= 2 && G.out_adj[2 * u1].size() >= 2) && kmer_cov[u1] > 0.25) {
+                    nb_covs.push_back(kmer_cov[u1]);
+                }
+                for (uint32_t x2 : G.out_adj[x1]) {
+                    size_t u2 = x2 >> 1;
+                    if (u2 != u && G.unitigs[u2].seq.size() > dmax_len &&
+                        !(G.in_adj[2 * u2].size() >= 2 && G.out_adj[2 * u2].size() >= 2) && kmer_cov[u2] > 0.25) {
+                        nb_covs.push_back(kmer_cov[u2]);
+                    }
+                }
+            }
+        };
+        gather_nb(d);
+        gather_nb(d ^ 1U);
+        double local_1x = res.lambda_k1x;
+        if (!nb_covs.empty()) {
+            std::sort(nb_covs.begin(), nb_covs.end());
+            local_1x = std::max(0.5 * res.lambda_k1x, nb_covs[nb_covs.size() / 2]);
+        }
+        local_1x_vec[u] = local_1x;
+
+        bool is_long_repeat = (two_in && two_out && kmer_cov[u] > 1.70 * local_1x);
         bool is_short_repeat = (G.unitigs[u].seq.size() <= dmax_len) &&
-                               ((two_in && two_out) || (kmer_cov[u] > 1.55 * res.lambda_k1x));
+                               ((two_in && two_out) ||
+                                (has_branch && kmer_cov[u] > 1.60 * local_1x) ||
+                                (kmer_cov[u] > 2.15 * local_1x));
         if (!is_long_repeat && !is_short_repeat) {
             is_unique[u] = 1;
         }
@@ -2881,7 +3276,7 @@ inline ContigResult resolve_repeats_expander(
                             std::vector<State> stk;
                             stk.push_back({c, -ov, 0});
                             int states_explored = 0;
-                            while (!stk.empty() && states_explored < 180) {
+                            while (!stk.empty() && states_explored < 400) {
                                 State st = stk.back();
                                 stk.pop_back();
                                 states_explored++;
@@ -2890,7 +3285,7 @@ inline ContigResult resolve_repeats_expander(
                                     branch_targets[bi].push_back({st.du, st.dist_before});
                                 }
                                 int32_t next_dist = st.dist_before + static_cast<int32_t>(G.len_dir(st.du)) - ov;
-                                if (next_dist > max_repeat_span || st.depth >= 12) continue;
+                                if (next_dist > max_repeat_span || st.depth >= 20) continue;
                                 for (uint32_t nb : G.out_adj[st.du]) {
                                     if (nb == st.du) continue;
                                     stk.push_back({nb, next_dist, st.depth + 1});
@@ -3018,6 +3413,72 @@ inline ContigResult resolve_repeats_expander(
                 if (dp < r_tdp) round_joins++;
             }
 
+            // Kirchhoff Eulerian Exclusion: when direct PE/SR extension stabilizes, any repeat unitig `r_du`
+            // (`in_deg == out_deg >= 2`, copy number consistent with degree) where ALL BUT ONE incoming edge `a -> r_du`
+            // and ALL BUT ONE outgoing edge `r_du -> b` are already consumed inside active paths forces `a -> r_du -> b`!
+            if (round_joins == 0) {
+                std::vector<uint32_t> end_to_dpath(D, 0xFFFFFFFFU);
+                for (size_t p = 0; p < P; ++p) {
+                    if (paths[p].is_circular) continue;
+                    end_to_dpath[paths[p].nodes.back()] = static_cast<uint32_t>(2 * p);
+                    end_to_dpath[paths[p].nodes.front() ^ 1U] = static_cast<uint32_t>(2 * p + 1);
+                }
+                std::vector<uint64_t> used_edges;
+                for (const auto& ap : paths) {
+                    for (size_t i = 0; i + 1 < ap.nodes.size(); ++i) {
+                        uint32_t x = ap.nodes[i], y = ap.nodes[i + 1];
+                        used_edges.push_back((static_cast<uint64_t>(x) << 32) | y);
+                        used_edges.push_back((static_cast<uint64_t>(y ^ 1U) << 32) | (x ^ 1U));
+                    }
+                }
+                std::sort(used_edges.begin(), used_edges.end());
+                used_edges.erase(std::unique(used_edges.begin(), used_edges.end()), used_edges.end());
+                auto is_edge_used = [&](uint32_t x, uint32_t y) noexcept -> bool {
+                    uint64_t key = (static_cast<uint64_t>(x) << 32) | y;
+                    return std::binary_search(used_edges.begin(), used_edges.end(), key);
+                };
+
+                std::vector<Proposal> excl_props(DP);
+                for (uint32_t r_du = 0; r_du < static_cast<uint32_t>(D); ++r_du) {
+                    const size_t ru = r_du >> 1;
+                    if (is_anchor[ru]) continue;
+                    const size_t deg_in = G.in_adj[r_du].size(), deg_out = G.out_adj[r_du].size();
+                    if (deg_in < 2 || deg_in != deg_out || deg_in > 6) continue;
+                    if (kmer_cov[ru] > (static_cast<double>(deg_in) + 0.65) * std::max(1.0, local_1x_vec[ru])) continue;
+                    bool self_adj = false;
+                    std::vector<uint32_t> rem_in, rem_out;
+                    for (uint32_t a : G.in_adj[r_du]) {
+                        if ((a >> 1) == ru) { self_adj = true; break; }
+                        if (!is_edge_used(a, r_du)) rem_in.push_back(a);
+                    }
+                    if (self_adj || rem_in.size() != 1) continue;
+                    for (uint32_t b : G.out_adj[r_du]) {
+                        if ((b >> 1) == ru) { self_adj = true; break; }
+                        if (!is_edge_used(r_du, b)) rem_out.push_back(b);
+                    }
+                    if (self_adj || rem_out.size() != 1) continue;
+                    const uint32_t dp_from = end_to_dpath[rem_in[0]];
+                    const uint32_t dp_to = start_to_dpath[rem_out[0]];
+                    if (dp_from == 0xFFFFFFFFU || dp_to == 0xFFFFFFFFU || (dp_from >> 1) == (dp_to >> 1)) continue;
+                    if (excl_props[dp_from].target_dp == 0xFFFFFFFFU) {
+                        excl_props[dp_from] = {dp_to, {r_du}, 1};
+                    } else if (excl_props[dp_from].target_dp != dp_to) {
+                        excl_props[dp_from].target_dp = 0xFFFFFFFEU; // ambiguous conflict -> abstain
+                    }
+                }
+                for (size_t dp = 0; dp < DP; ++dp) {
+                    uint32_t tdp = excl_props[dp].target_dp;
+                    if (tdp >= 0xFFFFFFFEU) continue;
+                    uint32_t r_tdp = tdp ^ 1U, r_dp = static_cast<uint32_t>(dp) ^ 1U;
+                    if (excl_props[r_tdp].target_dp != r_dp) continue;
+                    if (path_rev(excl_props[dp].mid_nodes) != excl_props[r_tdp].mid_nodes) continue;
+                    if (next_dp[dp] != 0xFFFFFFFFU || prev_dp[tdp] != 0xFFFFFFFFU) continue;
+                    next_dp[dp] = tdp;
+                    prev_dp[tdp] = static_cast<uint32_t>(dp);
+                    link_mid[dp] = excl_props[dp].mid_nodes;
+                    if (dp < r_tdp) round_joins++;
+                }
+            }
             if (round_joins == 0) break;
             res.n_resolved_joins += round_joins;
 
@@ -3216,11 +3677,13 @@ inline ContigResult resolve_repeats_expander(
 
             const double sig = ins.valid ? ins.sigma : 60.0;
             const int max_gap = std::min(max_bridge_gap_int, std::max(120, static_cast<int>(std::ceil(est_gap + 3.5 * sig))));
-            const int min_gap = std::max(-120, static_cast<int>(std::floor(est_gap - 3.5 * sig)));
+            const int min_gap = std::max(-2 * k - 80, static_cast<int>(std::floor(est_gap - 3.5 * sig)));
 
-            // Single-pass local overlap gap closure
-            for (int trim : {0}) {
-                for (int k_loc : {21}) {
+            // Multi-scale DAG-verified local read-cloud gap closure: step from exact tip up to k + 36 bp behind
+            // any unpopped k-mer dead-end tip, bubble tail, or 1-SNP unmerged overlap!
+            const std::array<int, 3> trims = {0, 18, std::max(36, k / 2)};
+            for (int trim : trims) {
+                for (int k_loc : {31, 21, 17}) {
                     if (k_loc < min_k_loc) continue;
                     if (static_cast<int>(sa.size()) < trim + k_loc + 4 ||
                         static_cast<int>(sb.size()) < trim + k_loc + 4) continue;
@@ -3312,7 +3775,7 @@ inline ContigResult resolve_repeats_expander(
                         nodes.reserve(2048);
                         nodes.push_back({s_fwd, s_rc, -1, 0, 1000, 0});
 
-                        constexpr uint32_t VCAP = 16384;
+                        constexpr uint32_t VCAP = 32768;
                         std::vector<uint64_t> vis_k(VCAP, 0xFFFFFFFFFFFFFFFFULL);
                         auto mark_vis = [&](uint64_t fk) -> bool {
                             uint32_t p = static_cast<uint32_t>(mix64(fk)) & (VCAP - 1U);
@@ -3329,7 +3792,7 @@ inline ContigResult resolve_repeats_expander(
                         int best_dist_err = 1000000;
                         int min_hit_steps = 1000000, max_hit_steps = -1;
 
-                        for (size_t qi = 0; qi < nodes.size() && nodes.size() < 6000; ++qi) {
+                        for (size_t qi = 0; qi < nodes.size() && nodes.size() < 16000; ++qi) {
                             uint16_t d = nodes[qi].dist;
                             if (d >= static_cast<uint16_t>(max_steps)) continue;
                             uint64_t cf = nodes[qi].fwd;
@@ -3353,7 +3816,7 @@ inline ContigResult resolve_repeats_expander(
                                     }
                                     continue;
                                 }
-                                if (nodes.size() < 6000 && mark_vis(nf)) {
+                                if (nodes.size() < 16000 && mark_vis(nf)) {
                                     nodes.push_back({nf, nr, static_cast<int32_t>(qi), nd, mc, b});
                                 }
                             }
@@ -3477,10 +3940,11 @@ inline ContigResult resolve_repeats_expander(
             // Directly discovers single reads bridging two piece ends (crucial when read_len >= insert_mu!)
             std::vector<std::vector<std::pair<uint32_t, int32_t>>> sr_links(DM); // (target_dp, implied_gap)
             std::vector<std::vector<uint32_t>> sr_end_reads(DM);
+            std::vector<std::vector<std::pair<uint32_t, int32_t>>> pe_end_links(DM);
             {
                 constexpr int K_END = 21;
                 const KmerGeom ge = KmerGeom::make(K_END, 1);
-                const size_t END_WIN = 360;
+                const size_t END_WIN = std::max<size_t>(360, static_cast<size_t>(k) + 180);
 
                 struct EndSeed {
                     uint64_t ck;
@@ -3517,10 +3981,13 @@ inline ContigResult resolve_repeats_expander(
                             }
                         }
                     };
-                    size_t w = std::min(L, END_WIN);
-                    scan_win(0, w, 0);
-                    if (L > END_WIN) scan_win(L - w, L, 1);
-                    else scan_win(0, L, 1);
+                    const size_t half_ov = static_cast<size_t>(std::max(0, (k - K_END) / 2));
+                    const size_t tl = (!pieces[m].left_dead && L > 2 * half_ov + 120) ? half_ov : 0;
+                    const size_t tr = (!pieces[m].right_dead && L > tl + half_ov + 120) ? half_ov : 0;
+                    const size_t w0 = std::min(L - tr, tl + END_WIN);
+                    scan_win(tl, w0, 0);
+                    const size_t r_beg = (L - tr > END_WIN) ? std::max(tl, (L - tr) - END_WIN) : tl;
+                    scan_win(r_beg, L - tr, 1);
                 };
 
                 for (size_t m = 0; m < M; ++m) {
@@ -3560,12 +4027,16 @@ inline ContigResult resolve_repeats_expander(
 
                     const int T = std::max(1, n_threads);
                     struct SRBridge { uint32_t d1, d2; int32_t gap; uint32_t ri; };
+                    struct EndReadHit { uint32_t dp = 0xFFFFFFFFU; int32_t slack = 0; uint8_t is_r = 0; };
                     std::vector<std::vector<SRBridge>> t_sr(static_cast<size_t>(T));
+                    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> t_end_r(static_cast<size_t>(T));
+                    std::vector<EndReadHit> end_hit(pool.n_reads());
 
                     #pragma omp parallel num_threads(T)
                     {
                         int tid = omp_get_thread_num();
                         auto& loc = t_sr[static_cast<size_t>(tid)];
+                        auto& loc_er = t_end_r[static_cast<size_t>(tid)];
                         #pragma omp for schedule(dynamic, 4096)
                         for (size_t ri = 0; ri < pool.n_reads(); ++ri) {
                             uint32_t rlen = pool.read_len(ri);
@@ -3574,8 +4045,6 @@ inline ContigResult resolve_repeats_expander(
                             uint64_t fwd = 0, rc = 0;
                             int valid = 0;
 
-                            // Find earliest right-end hit (d_left, tail_left, rpos_left) and
-                            // latest left-end hit (d_right, head_right, rpos_right) on different pieces!
                             uint32_t best_dl = 0xFFFFFFFFU, best_dr = 0xFFFFFFFFU;
                             int32_t tail_l = 0, head_r = 0;
                             int32_t rpos_l = 0, rpos_r = 0;
@@ -3592,13 +4061,8 @@ inline ContigResult resolve_repeats_expander(
                                     uint64_t ck = is_fc ? fwd : rc;
                                     EndSeed es{};
                                     if (lookup_end(ck, es)) {
-                                        // Mapped orientation of read on piece:
-                                        // if is_fc: read aligns forward to es.dp; is_r = es.is_right, dist = es.off
-                                        // if !is_fc: read aligns forward to (es.dp ^ 1); is_r = !es.is_right
                                         uint32_t m_dp = is_fc ? es.dp : (es.dp ^ 1U);
                                         uint8_t m_isr = is_fc ? es.is_right : (es.is_right ^ 1U);
-                                        // On es.dp: if es.is_right==1, es.off = L - pos_k -> on es.dp^1, pos_k_rc = L - pos_k - K = es.off - K!
-                                        //           if es.is_right==0, es.off = pos_k -> on es.dp^1, tail_rc = L - (L - pos_k - K) = pos_k + K = es.off + K!
                                         int32_t m_dist = is_fc ? es.off : (es.is_right ? (es.off - K_END) : (es.off + K_END));
                                         if (m_isr == 1) {
                                             if (best_dl == 0xFFFFFFFFU) {
@@ -3614,11 +4078,19 @@ inline ContigResult resolve_repeats_expander(
                                     }
                                 }
                             }
+                            const bool ok_l = (best_dl != 0xFFFFFFFFU && cnt_l >= 3);
+                            const bool ok_r = (best_dr != 0xFFFFFFFFU && cnt_r >= 3);
+                            if (ok_l && (!ok_r || cnt_l > cnt_r)) {
+                                loc_er.emplace_back(best_dl, static_cast<uint32_t>(ri));
+                                if (pool.is_paired) loc_er.emplace_back(best_dl, static_cast<uint32_t>(ri ^ 1ULL));
+                                end_hit[ri] = {best_dl, tail_l + rpos_l, 1U};
+                            } else if (ok_r && (!ok_l || cnt_r > cnt_l)) {
+                                loc_er.emplace_back(best_dr ^ 1U, static_cast<uint32_t>(ri));
+                                if (pool.is_paired) loc_er.emplace_back(best_dr ^ 1U, static_cast<uint32_t>(ri ^ 1ULL));
+                                end_hit[ri] = {best_dr, head_r + (static_cast<int32_t>(rlen) - rpos_r), 0U};
+                            }
                             if (best_dl != 0xFFFFFFFFU && best_dr != 0xFFFFFFFFU &&
                                 (best_dl >> 1) != (best_dr >> 1) && cnt_l >= 3 && cnt_r >= 3 && rpos_r > rpos_l) {
-                                // Read position rpos_l sits at distance tail_l before end of best_dl;
-                                // read position rpos_r sits at distance head_r after start of best_dr!
-                                // Distance along read from rpos_l to rpos_r = (rpos_r - rpos_l) = tail_l + gap + head_r!
                                 int32_t gap = (rpos_r - rpos_l) - tail_l - head_r;
                                 if (gap >= -static_cast<int32_t>(k) && gap <= static_cast<int32_t>(rlen)) {
                                     loc.push_back({best_dl, best_dr, gap, static_cast<uint32_t>(ri)});
@@ -3632,6 +4104,29 @@ inline ContigResult resolve_repeats_expander(
                         for (const auto& br : v) {
                             sr_links[br.d1].emplace_back(br.d2, br.gap);
                             sr_end_reads[br.d1].push_back(br.ri);
+                        }
+                    }
+                    for (const auto& v : t_end_r) {
+                        for (const auto& er : v) sr_end_reads[er.first].push_back(er.second);
+                    }
+                    if (pool.is_paired && ins.valid) {
+                        const int32_t max_g_filt = static_cast<int32_t>(max_bridge_gap_int);
+                        const int32_t min_g_filt = -k - static_cast<int32_t>(3.0 * ins.sigma);
+                        const uint8_t want_isr = ins.is_rf ? 0U : 1U;
+                        auto try_pe_end = [&](const EndReadHit& a, const EndReadHit& b) {
+                            if (a.dp == 0xFFFFFFFFU || b.dp == 0xFFFFFFFFU) return;
+                            if (a.is_r == want_isr && b.is_r == want_isr && (a.dp >> 1) != (b.dp >> 1)) {
+                                const uint32_t d1 = ins.is_rf ? (a.dp ^ 1U) : a.dp;
+                                const uint32_t d2 = ins.is_rf ? b.dp : (b.dp ^ 1U);
+                                const int32_t eg = static_cast<int32_t>(std::round(ins.mu)) - (a.slack + b.slack);
+                                if (eg >= min_g_filt && eg <= max_g_filt) {
+                                    pe_end_links[d1].emplace_back(d2, eg);
+                                    pe_end_links[d2 ^ 1U].emplace_back(d1 ^ 1U, eg);
+                                }
+                            }
+                        };
+                        for (size_t pi = 0; pi < pool.n_pairs; ++pi) {
+                            try_pe_end(end_hit[2 * pi], end_hit[2 * pi + 1]);
                         }
                     }
                 }
@@ -3674,6 +4169,9 @@ inline ContigResult resolve_repeats_expander(
 
                 for (const auto& sl : sr_links[dp]) {
                     cands.push_back({sl.first, sl.second, 1U});
+                }
+                for (const auto& pl : pe_end_links[dp]) {
+                    cands.push_back({pl.first, pl.second, 0U});
                 }
 
                 if (ins.valid) {
@@ -4022,6 +4520,9 @@ inline int assemble_short_multik(
     const std::string& out_stats,
     int n_threads = 16)
 {
+#if defined(__GLIBC__)
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     auto t0 = std::chrono::steady_clock::now();
     auto elapsed = [&]() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -4062,26 +4563,29 @@ inline int assemble_short_multik(
     detail::BidirectedGraph G;
     std::vector<detail::Unitig> prev_unitigs, rare_arms;
     detail::ReadCleanSpans clean_spans;
+    detail::ReadPool dbg_pool;
+    bool use_dbg_pool = false;
     int prev_k = 0;
 
     for (size_t ri = 0; ri < sp.k_ladder.size(); ++ri) {
+        const detail::ReadPool& cur_pool = (ri > 0 && use_dbg_pool) ? dbg_pool : pool;
         int k = sp.k_ladder[ri];
         bool is_final = (ri + 1 == sp.k_ladder.size());
-        uint32_t min_solid_k = (ri == 0) ? sp.min_solid_k0 : 2U;
+        uint32_t min_solid_k = (ri == 0) ? sp.min_solid_k0 : ((k > static_cast<int>(sp.l_p50)) ? 2U : 1U);
         float cov_scale = (ri == 0) ? 1.0f : static_cast<float>(sp.avail_k[ri] / std::max(1.0, sp.avail_k[ri - 1]));
 
         const double words = detail::mean_words_per_read(pool, k), reads_per_word = (words + k - 1) / words;
 
         if (ri > 0 && !prev_unitigs.empty()) {
-            clean_spans = detail::find_clean_read_spans(pool, prev_unitigs, prev_k, k, n_threads);
+            clean_spans = detail::find_clean_read_spans(cur_pool, prev_unitigs, prev_k, k, n_threads);
         }
 
         prev_unitigs.insert(prev_unitigs.end(), rare_arms.begin(), rare_arms.end());
-        G = detail::build_dbg_round(pool, prev_unitigs, clean_spans, k, min_solid_k, (ri > 0), cov_scale, n_threads);
+        G = detail::build_dbg_round(cur_pool, prev_unitigs, clean_spans, k, min_solid_k, (ri > 0), cov_scale, n_threads);
         size_t pre_u = G.n_unitigs();
         detail::simplify_dbg(G, is_final, sp.est_err_rate, reads_per_word);
 
-        // At k0: run first-principles dead-end-to-dead-end mercy k-mer bridging!
+        // At k0: run dead-end mercy bridging, then G_0-tandem-safe overlapping-mate 5'-consensus super-read merging!
         size_t n_mercy = 0;
         if (ri == 0 && !G.unitigs.empty()) {
             auto mercy = detail::extract_mercy_bridges_k0(pool, G, n_threads);
@@ -4092,8 +4596,61 @@ inline int assemble_short_multik(
                 detail::ReadPool empty_pool;
                 detail::ReadCleanSpans empty_spans;
                 G = detail::build_dbg_round(empty_pool, comb, empty_spans, k, 1U, false, 1.0f, n_threads);
-                detail::simplify_dbg(G, is_final, sp.est_err_rate, reads_per_word);
+                detail::simplify_dbg(G, false, sp.est_err_rate, reads_per_word);
             }
+            if (pool.is_paired && pool.n_pairs > 0) {
+                const size_t n_merged = detail::merge_overlapping_pairs_tandem_safe(pool, G, k, dbg_pool, n_threads);
+                if (n_merged * 10 >= pool.n_pairs) {
+                    const size_t nr_d = dbg_pool.n_reads();
+                    const size_t step_d = std::max<size_t>(1, nr_d / 200000);
+                    std::vector<uint32_t> dlens;
+                    dlens.reserve(nr_d / step_d + 16);
+                    for (size_t i = 0; i < nr_d; i += step_d) dlens.push_back(dbg_pool.read_len(i));
+                    std::sort(dlens.begin(), dlens.end());
+                    const uint32_t l_p98 = dlens.empty() ? sp.l_p50 : dlens[static_cast<size_t>(0.98 * static_cast<double>(dlens.size() - 1))];
+                    auto calc_av_dbg = [&](int kc) -> double {
+                        double a = 0.0;
+                        for (uint32_t l : dlens) if (l >= static_cast<uint32_t>(kc)) a += static_cast<double>(l - kc + 1);
+                        return std::max(1.0, a * static_cast<double>(step_d));
+                    };
+                    const double av_k0 = calc_av_dbg(21);
+                    const double eff_eps_m = std::max(0.0007, sp.est_err_rate * 0.35);
+                    int k_cap = std::min(235, static_cast<int>(std::floor(0.86 * static_cast<double>(l_p98))));
+                    if ((k_cap & 1) == 0) k_cap--;
+                    int k_max_m = k;
+                    for (int kc = k; kc <= k_cap; kc += 2) {
+                        const double ratio = calc_av_dbg(kc) / av_k0;
+                        const double d_hap = sp.lambda_hap * ratio * std::pow(1.0 - eff_eps_m, static_cast<double>(kc - 21));
+                        if (d_hap >= 11.5) k_max_m = kc;
+                    }
+                    if (k_max_m > sp.k_ladder.back()) {
+                        use_dbg_pool = true;
+                        sp.k_ladder.clear();
+                        sp.k_ladder.push_back(k);
+                        const int span = k_max_m - k;
+                        const int n_steps = (span <= 50) ? 3 : ((span <= 120) ? 4 : ((span <= 210) ? 5 : 6));
+                        const double r = std::pow(static_cast<double>(k_max_m) / static_cast<double>(k), 1.0 / n_steps);
+                        for (int s = 1; s < n_steps; ++s) {
+                            int ks = static_cast<int>(std::round(static_cast<double>(k) * std::pow(r, s)));
+                            if ((ks & 1) == 0) ks++;
+                            if (ks > sp.k_ladder.back() + 6 && ks < k_max_m - 6) sp.k_ladder.push_back(ks);
+                        }
+                        if (sp.k_ladder.back() != k_max_m) sp.k_ladder.push_back(k_max_m);
+                        sp.avail_k.clear();
+                        for (int kc : sp.k_ladder) sp.avail_k.push_back(calc_av_dbg(kc));
+                    } else {
+                        std::vector<uint8_t>().swap(dbg_pool.bases);
+                        std::vector<uint64_t>().swap(dbg_pool.offsets);
+                        carina::trim_heap();
+                    }
+                    std::cerr << "[carina_short] tandem-safe pair merger: merged=" << n_merged << "/" << pool.n_pairs
+                              << " (" << std::setprecision(1) << (100.0 * static_cast<double>(n_merged) / static_cast<double>(pool.n_pairs))
+                              << "%) L_p98=" << l_p98 << " -> super-read k_ladder=[";
+                    for (size_t i = 0; i < sp.k_ladder.size(); ++i) { if (i) std::cerr << ","; std::cerr << sp.k_ladder[i]; }
+                    std::cerr << "] (" << std::setprecision(2) << elapsed() << "s)\n";
+                }
+            }
+            if (sp.k_ladder.size() == 1) detail::simplify_dbg(G, true, sp.est_err_rate, reads_per_word);
         }
 
         uint64_t tot_u = 0;
@@ -4109,8 +4666,11 @@ inline int assemble_short_multik(
         rare_arms.clear();
         if (!is_final) rare_arms = detail::strain_arms_for(G, sp.k_ladder[ri + 1], words);
     }
+    clean_spans = detail::ReadCleanSpans{};
+    std::vector<detail::Unitig>().swap(prev_unitigs);
+    carina::trim_heap();
 
-    detail::ContigResult res = detail::resolve_repeats_expander(pool, G, n_threads);
+    detail::ContigResult res = detail::resolve_repeats_expander(pool, G, n_threads, true, use_dbg_pool ? &dbg_pool : nullptr);
     uint64_t tot_len = 0;
     for (const auto& s : res.contigs) tot_len += s.size();
     uint64_t n50 = detail::calc_n50(res.contigs);

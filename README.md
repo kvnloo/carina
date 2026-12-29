@@ -1,118 +1,92 @@
-# CARINA — Zero-Tuning Haplotype-Resolved De Novo Genome Assembler
+# CARINA
 
-[![Paper PDF](https://img.shields.io/badge/Paper-PDF-b31b1b.svg)](https://github.com/openevidence/carina/blob/main/paper/CARINA.pdf)
+**Zero-tuning-knob genome assembly across PacBio HiFi, Oxford Nanopore, Illumina paired-end, hybrid, parental Trio, and Hi-C reads.**
 
-**v1.2.0** · One unified, strand-symmetric command assembles PacBio HiFi, Oxford Nanopore, Illumina paired-end, or unlabeled mixed hybrids from 4-Mb bacteria to 3.1-Gb diploid human genomes — no technology flags, genome-size guesses, or manual ploidy switches.
+CARINA (`carina-asm`) is a single C++20/OpenMP executable wrapped in a lightweight Python CLI. It derives its k-mer seed geometry, error-rate laws, coverage copy-number flow, pore-strand consensus model, and diploid phasing directly from each dataset with zero user-facing algorithmic tuning flags and zero dataset-specific branches.
 
-https://github.com/user-attachments/assets/3f6a5c64-9938-45e0-8625-1082d69787e5
-
-![CARINA v1.2.0 benchmarks comparing v1.2.0 against v1.1.0 and incumbents across all 19 paired HiFi, ONT, Illumina PE, hybrid, eukaryotic, and human chromosome benchmarks plus full 3.1-Gb human HG002 diploid WGS, 8 robustness stress tests, and 5-class null controls.](figures/fig_v120_benchmarks.png)
-
-**CARINA** (**C**overage-**A**daptive **R**egime-**I**nvariant **N**on-parametric **A**ssembler) is a C++20/OpenMP haplotype-resolved *de novo* assembler with zero tuning knobs. It infers read accuracy, coverage, repeat copy number, and diploid phasing directly from raw sequences, with optional parental Trio, Hi-C, and ultra-long scaffolding inputs.
-
-## Why CARINA
-
-- **One unified engine across every long-read and hybrid technology:** PacBio HiFi, R10.4.1 ONT, noisy ONT, and unlabeled short+long hybrids all run through one disk-backed copy-number-flow engine with zero mode switches or error-rate cliffs.
-- **Universal peak RAM reduction across all 19 paired benchmarks (11% to 75% less RAM vs v1.1.0):** Cuts *S. cerevisiae* ONT 2.05x (6.97 to 3.40 GiB), *C. elegans* HiFi 46.3% (7.04 to 3.78 GiB), *V. cholerae* 675x ONT 17.6% (10.52 to 8.66 GiB), HG002 chr1 Trio† 19.9% (7.69 to 6.15 GiB), full 3.1-Gb human WGS† to 62.86 GiB (1.89x below hifiasm 0.25.0's 118.99 GiB), and paired-end Illumina 3.74x to 3.98x (12.79 to 3.21 GiB and 10.97 to 2.93 GiB).
-- **Per-component depth modeling and zero global scalar cliffs:** Every chromosome, aneuploid replicon, organelle, minor bacterial strain, and multi-plasmid mixture is modeled at its own local depth — fixing multi-coverage diploid collapse, non-monotone plasmid drops, intra-haplotype segmental-duplication Hi-C phase inversions, single-outlier short-read wipeouts, minor-strain erasure, and IBD/male-X Trio aborts.
-- **True 0-flip 50% per-read reverse-complement and thread-count invariance:** Strand-symmetric canonical error correction, graph resolution, and fixed-point latent pore-strand polishing yield bit-exact identical assemblies across 50% per-read reverse-complement (8/8 tested real controls) and across thread counts (1/4/16 threads in the determinism suite, 1/2/4/8 threads on strand-asymmetric nanopore unit tests, and 1–7 threads on mixed-strain and multi-depth controls).
-
-## Installation
-
-```bash
-pip install carina-asm
-```
-
-CARINA compiles its native C++20/OpenMP binary during installation (supporting OpenMP on Linux and OpenMP-free builds on macOS Apple Clang).
+![CARINA v1.3.0 Benchmarks](figures/fig_v130_benchmarks.png)
 
 ## Quick Start
 
 ```bash
-# Single long-read or unlabeled mixed hybrid FASTQ/FASTA (HiFi, ONT, or hybrid — auto-detected)
+pip install carina-asm
+
+# Long-read (PacBio HiFi or ONT) haploid or diploid assembly
 carina assemble --reads reads.fastq.gz --out assembly.fasta --threads 16
 
-# Diploid primary and phased haplotypes (HiFi only, or add Hi-C / Trio / ultra-long reads)
-carina assemble --reads hifi.fq.gz --out all.fa --primary pri.fa --hap1 h1.fa --hap2 h2.fa --threads 32
+# Diploid primary + phased haplotypes with parental Trio (.yak) or Hi-C reads
+carina assemble --reads reads.fastq.gz --out all.fa --primary pri.fa --hap1 hap1.fa --hap2 hap2.fa \
+    --pat pat.yak --mat mat.yak --threads 32
 
-# Trio-binned human diploid assembly from independent parental yak databases
-carina assemble --reads hifi.fq.gz --hap1-yak pat.yak --hap2-yak mat.yak --out all.fa --primary pri.fa --hap1 h1.fa --hap2 h2.fa --threads 32
+carina assemble --reads reads.fastq.gz --out all.fa --primary pri.fa --hap1 hap1.fa --hap2 hap2.fa \
+    --h1 hic_R1.fastq.gz --h2 hic_R2.fastq.gz --threads 32
 
-# Hi-C phased diploid assembly with optional ultra-long reads
-carina assemble --reads hifi.fq.gz --h1 hic_R1.fq.gz --h2 hic_R2.fq.gz --out all.fa --primary pri.fa --hap1 h1.fa --hap2 h2.fa --threads 32
-
-# Paired-end Illumina short reads
-carina assemble --reads R1.fastq.gz --reads2 R2.fastq.gz --out assembly.fasta --threads 16
+# Pure Illumina paired-end or hybrid long + short assembly
+carina assemble --reads R1.fastq.gz --reads2 R2.fastq.gz --out short.fa --threads 16
+carina assemble --reads long.fastq.gz --short-reads R1.fastq.gz --short-reads2 R2.fastq.gz --out hybrid.fa --threads 16
 ```
 
-*Output note:* `--out` writes all assembled diploid contigs (both haplotypes); pass `--primary`, `--hap1`, and `--hap2` to also emit collapsed primary and phased haplotype FASTAs.
+> **Note on diploid outputs:** `--out` writes the full assembly (both phased haplotypes plus homozygous contigs). Pass `--primary`, `--hap1`, and `--hap2` to also write deduplicated primary and per-haplotype FASTAs.
 
-## Benchmarks
+## What Is New in v1.3.0
 
-### 1. Paired Same-Hardware Benchmarks: CARINA v1.1.0 vs v1.2.0 (30-vCPU x86_64 CPU)
+- **5.15x to 5.19x faster high-depth 675x ONT/hybrid assembly (1.23x to 1.67x faster across other ONT sets) at up to 2.23x lower RAM:** Canonical strand-symmetric 192x Poisson thinning, continuous raw-spectrum Poisson EC learning, zero-allocation OVL Pass-1 containment prechecking, 8-byte snake Myers alignment, and 1 to 2 GiB bounded `ReadChoice` tiles cut 675x *V. cholerae* ONT from 1,633 s to 317 s (4.34 GiB), *S. cerevisiae* ONT from 384 s / 3.46 GiB to 232 s / 1.55 GiB, while 3.51 Gb human HG002 chr20 1-flowcell ONT (unphased ONT-only; v1.2.0 stopped at 3,600 s on 30 vCPUs) completes in 755 s at 7.02 GiB with 0 false joins under the 100 kb rule (pri/h1 NG50 34.09 / 33.41 Mb, h2 N50 12.46 Mb, 99.46% diploid k-mer completeness).
+- **1.11x to 2.06x faster eukaryotic and human diploid HiFi assembly:** Multi-core largest-first dirty-skip `CopyFlow`, exact `SiteLaw` upper bounds, AVX2/scalar SplitMix64 `ReadChoice`, and parallel gzip/FASTA/FASTQ/BAM loading (441/441 zlib-exact) speed up *D. melanogaster* F1 1.75x (1,176 s to 672 s, N50 20.87 to 21.68 Mb), *A. thaliana* 1.38x (616 s to 445 s), *C. elegans* 1.33x (423 s to 317 s, 3.56 GiB, N50 11.29 Mb), chr20 Trio 2.06x (412 s to 200 s), chr20 Hi-C 1.32x (213.8 s to 161.9 s, improving all four switch/Hamming metrics), and 250 Mb chr1 Trio 1.45x (1,093 s to 754 s, 0 paternal structural flags, QV 63.55).
+- **Guaranteed finite `CopyFlowModel` convergence:** Exact profile-cost monotone Lyapunov stopping eliminates the infinite 2-cycle hang on high-depth chromosomes beside 1x foreign ONT contamination (1.5 Mb chr + 1x 6 Mb foreign ONT finishes in 18.26 s at 1.56 GiB with an exact 1,500,000 bp circular chromosome [0 base errors] plus 121 kb in 2 small foreign contigs, vs an indefinite hang in v1.2.0).
+- **Leaner, sharper pure Illumina PE:** 1x-anchored 0-mismatch super-read merging and multi-scale DAG gap closing cut PE RAM another 29% to 38% (2.30 GiB on *V. cholerae*, 1.82 GiB on *P. aeruginosa* — 5.6x to 6.0x lower than v1.1.0), reducing *V. cholerae* contigs 34% (682 to 449) and lifting QV from 30.46 to 32.94 while preserving minor-strain separation (0.9949 recovery).
 
-Every v1.1.0-vs-v1.2.0 row below ran paired side-by-side on identical 30-vCPU x86_64 hardware with hard memory caps. Primary N50 and exhaustive read-based yak QV (`-f 0`, adjusted) are reported on `--primary` against each dataset's own read k-mer database.
+## Paired Benchmarks: CARINA v1.2.0 vs v1.3.0
 
-| Dataset | v1.1.0 Primary N50 | v1.2.0 Primary N50 | v1.1.0 Contigs | v1.2.0 Contigs | v1.1.0 QV (adj) | v1.2.0 QV (adj) | v1.1.0 Wall (s) | v1.2.0 Wall (s) | v1.1.0 RAM (GiB) | v1.2.0 RAM (GiB) | 50%-RC |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| *C. elegans* HiFi | 10.41 Mb | 10.40 Mb | 44 | 44 | 59.55 | 60.87 | 381 | 405 | 7.04 | 3.78 | Exact |
-| *A. thaliana* HiFi | 22.17 Mb | 22.17 Mb | 85 | 95 | 58.21 | 58.25 | 620 | 487 | 5.74 | 4.49 | — |
-| *D. melanogaster* F1 HiFi | 20.62 Mb | 20.87 Mb | 346 | 386 | 55.83 | 55.95 | 1188 | 1308 | 7.78 | 6.44 | — |
-| *S. pombe* 20x HiFi | 4.73 Mb | 4.73 Mb | 19 | 19 | 76.42 | 76.62 | 14.5 | 14.4 | 0.90 | 0.79 | Exact |
-| *S. pombe* 30x HiFi | 4.73 Mb | 4.73 Mb | 21 | 21 | 78.56 | 79.13 | 21.8 | 24.8 | 1.40 | 1.14 | Exact |
-| *L. monocytogenes* ONT | 2.94 Mb | 2.94 Mb | 1 | 1 | Inf | Inf | 290 | 311 | 6.17 | 3.29 | — |
-| *E. coli* 25922 ONT | 5.13 Mb | 5.13 Mb | 6 | 6 | 64.96 | 64.07 | 204 | 266 | 5.72 | 3.21 | Exact |
-| *S. cerevisiae* ONT | 0.80 Mb | 0.80 Mb | 26 | 26 | 53.79 | 54.62 | 254 | 381 | 6.97 | 3.40 | — |
-| *V. cholerae* 675x ONT | 3.08 Mb | 3.08 Mb | 4 | 8 | Inf | 43.18 | 1526 | 1446 | 10.52 | 8.66 | — |
-| *V. cholerae* 675x Hybrid | 3.08 Mb | 3.08 Mb | 4 | 8 | 41.39 | 27.01 | 1452 | 1485 | 10.64 | 8.89 | Exact |
-| *C. difficile* 28% GC HiFi | 4.23 Mb | 4.22 Mb | 2 | 2 | Inf | Inf | 31.4 | 34.2 | 1.67 | 1.39 | — |
-| *K. pneumoniae* HiFi | 5.40 Mb | 5.40 Mb | 3 | 3 | Inf | Inf | 45.1 | 44.0 | 1.36 | 0.96 | — |
-| *P. aeruginosa* 67% GC HiFi | 6.71 Mb | 6.71 Mb | 5 | 5 | Inf | Inf | 24.9 | 27.3 | 1.20 | 1.07 | Exact |
-| Human HG00733 MHC (5 Mb) | 4.98 Mb | 4.98 Mb | 1 | 1 | 49.50 | 49.50 | 12.6 | 15.3 | 0.73 | 0.45 | Exact |
+Rows in the first two tables and chr20 Trio/Hi-C are matched same-hardware paired runs (`c3d-standard-30`, 30 vCPUs, 60 GiB hard memory cap) comparing live v1.2.0 against v1.3.0; chr1 Trio ran on separate 32-CPU cloud containers (an earlier pre-v1.2.0 build ran in 848.8 s, against which the speedup is 1.13x), and human chr20 ONT is an unpaired benchmark row. Base quality is exhaustive whole-file `yak qv -p -f 0` (adjusted QV), except chr1 and chr20 Trio (which skip contigs under 100 kb) and human chr20 ONT (which reports T2T 31-mer QV).
 
-| Paired-End Illumina Dataset | v1.1.0 N50 | v1.2.0 N50 | v1.1.0 Contigs | v1.2.0 Contigs | v1.1.0 QV (adj) | v1.2.0 QV (adj) | v1.1.0 Wall (s) | v1.2.0 Wall (s) | v1.1.0 RAM (GiB) | v1.2.0 RAM (GiB) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| *V. cholerae* Illumina PE | 178.0 kb | 177.7 kb | 522 | 682 | 31.22 | 30.46 | 47.9 | 62.6 | 12.79 | 3.21 |
-| *P. aeruginosa* Illumina PE | 321.3 kb | 340.2 kb | 206 | 115 | 44.61 | 45.02 | 70.6 | 91.2 | 10.97 | 2.93 |
+### Long-Read & Hybrid Benchmarks
 
-On *D. melanogaster* F1 HiFi, v1.2.0 raises primary N50 from 20.62 to 20.87 Mb and adjusted QV from 55.83 to 55.95 while cutting peak RAM 17.2% (7.78 to 6.44 GiB). On *C. elegans* HiFi, v1.2.0 cuts RAM 46.3% (7.04 to 3.78 GiB) and raises adjusted QV +1.32 (59.55 to 60.87). On *A. thaliana* HiFi, v1.2.0 runs 21.5% faster (487 vs 620 s) with 21.8% less RAM (4.49 vs 5.74 GiB) and higher QV (58.25). On *S. cerevisiae* ONT, v1.2.0 cuts RAM in half (6.97 to 3.40 GiB) and raises adjusted QV +0.83 (53.79 to 54.62, above hifiasm `--ont`'s 50.31). On *P. aeruginosa* Illumina PE, v1.2.0 cuts peak RAM 3.74x (10.97 to 2.93 GiB), reduces contig count 44% (206 to 115), raises N50 (321.3 to 340.2 kb), and lifts QV (+0.41 to 45.02). On *V. cholerae* 675x ONT and hybrid, v1.2.0 preserves a genuine 27x cross-barcode foreign molecule via its lowest-peak spectrum law while keeping both *V. cholerae* chromosomes (3.08 Mb and 1.11 Mb) at QV Inf on ONT and QV 66.58 / Inf on hybrid (`l100k` adjusted QV 61.59, 0-flip 50%-RC exact) with 17.6% less RAM (8.66 vs 10.52 GiB) and faster ONT wall time (1,446 vs 1,526 s).
+| Dataset | v1.3.0 Primary N50 | v1.3.0 Contigs | v1.3.0 QV (adj) | v1.3.0 Wall (s) | v1.3.0 RAM (GiB) | v1.2.0 Wall (s) / RAM (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| C. elegans HiFi | 11.286 Mb | 46 | 60.89 | 316.63 | 3.560 | 422.68 / 3.800 |
+| A. thaliana HiFi | 22.174 Mb | 92 | 58.31 | 444.90 | 4.432 | 616.07 / 4.497 |
+| D. melanogaster F1 HiFi | 21.676 Mb | 399 | 55.34 | 672.38 | 7.482 | 1175.91 / 6.411 |
+| S. pombe 20x HiFi | 4.727 Mb | 19 | 76.42 | 13.61 | 1.036 | 15.63 / 0.814 |
+| S. pombe 30x HiFi | 4.727 Mb | 21 | 79.04 | 21.35 | 1.130 | 24.54 / 1.148 |
+| L. monocytogenes ONT | 2.945 Mb | 2 | 74.84 | 207.67 | 2.493 | 347.28 / 3.315 |
+| E. coli 25922 ONT | 5.132 Mb | 6 | 64.11 | 222.64 | 2.465 | 273.02 / 3.289 |
+| S. cerevisiae ONT | 0.801 Mb | 25 | 54.45 | 232.09 | 1.553 | 383.86 / 3.459 |
+| V. cholerae 675x ONT | 3.028 Mb | 12 | 31.82 | 317.01 | 4.343 | 1633.33 / 8.607 |
+| V. cholerae 675x Hybrid | 3.028 Mb | 12 | 30.25 | 312.77 | 4.601 | 1624.81 / 8.801 |
+| C. difficile 28% GC HiFi | 4.220 Mb | 2 | Inf | 31.46 | 1.368 | 37.54 / 1.399 |
+| K. pneumoniae HiFi | 5.402 Mb | 3 | Inf | 44.67 | 1.019 | 52.53 / 0.959 |
+| P. aeruginosa 67% GC HiFi | 6.711 Mb | 5 | Inf | 27.61 | 1.040 | 31.31 / 1.033 |
+| Human HG00733 MHC (5 Mb) | 4.980 Mb | 1 | 49.48 | 13.85 | 0.690 | 15.31 / 0.453 |
 
-### 2. Human Diploid Benchmarks (HG002 chr20, chr1, and Full 3.1-Gb WGS)
+### Pure Illumina Paired-End Benchmarks
 
-All Trio rows below use independent real HG003/HG004 adult parental yak databases as input and are scored against independent HG002 truth markers.
+| Dataset | v1.3.0 N50 | v1.3.0 Contigs | v1.3.0 QV (adj) | v1.3.0 Wall (s) | v1.3.0 RAM (GiB) | v1.2.0 Wall (s) / RAM (GiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| V. cholerae Illumina PE | 177.713 kb | 449 | 32.94 | 79.39 | 2.300 | 70.09 / 3.226 |
+| P. aeruginosa Illumina PE | 321.262 kb | 119 | 44.91 | 100.01 | 1.816 | 89.96 / 2.916 |
 
-| Dataset | Mode / Version | Primary N50 | Haplotype N50 / NGA50 (H1 / H2) | Switch (%) | Hamming (%) | Base Quality (QV) | Wall | Peak RAM |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| HG002 chr20 (30c) | v1.1.0 Real-Parent Trio (chr20) | 36.53 Mb | 23.26 / 35.15 Mb | 0.125 / 0.129 | 0.079 / 0.075 | 66.87 | 340.5 s | 3.64 GiB |
-| HG002 chr20 (30c) | **v1.2.0 Real-Parent Trio (chr20)** | 36.53 Mb | 23.26 / 35.15 Mb | 0.133 / **0.120** | 0.084 / **0.068** | **67.38** | **274.2 s** | **2.89 GiB** |
-| HG002 chr20 (30c) | v1.1.0 Real Hi-C | 64.86 Mb | 64.06 / 14.00 Mb | 0.141 / 0.276 | 0.451 / 2.033 | — | 190.4 s | 2.87 GiB |
-| HG002 chr20 (30c) | **v1.2.0 Real Hi-C** | **64.86 Mb** | **64.06** / 14.00 Mb | 0.174 / **0.201** | 0.577 / **1.443** | — | 245.4 s | **2.09 GiB** |
-| HG002 chr1 (32c) | v1.1.0 Real-Parent Trio (chr1) | 145.72 Mb | 142.43 / 70.46 Mb (NGA50) | 0.112 / 0.171 | 0.068 / 0.114 | 63.12 | 927.2 s | 7.69 GiB |
-| HG002 chr1 (32c) | **v1.2.0† Real-Parent Trio (chr1)** | 145.72 Mb | **142.43 / 70.46 Mb (NGA50)** | **0.108** / 0.172 | **0.066 / 0.114** | 63.00 | **848.8 s** | **6.15 GiB** |
-| Full 3.1-Gb HG002 WGS (32c) | **v1.2.0† Real-Parent Trio WGS** | **90.00 Mb** | **57.94 / 66.11 Mb (NGA50)** | **0.075 / 0.047** | **0.272 / 0.156** | **67.18 / 69.37** (T2T 61.44 / 61.61) | 3.22 h | **62.86 GiB** |
+### Human Diploid Benchmarks (HG002 Real-Parent Trio, Real Hi-C, & Human ONT)
 
-†Full 3.1-Gb HG002 Real-Parent Trio WGS (`109.1 Gb` Revio S2 HiFi + real HG003/HG004 adult parents, 32 CPUs) and paired HG002 chr1 Real-Parent Trio (32 CPUs) ran on the v1.2.0 engine immediately prior to folding the 8 multi-coverage/edge-case robustness fixes (`e9a4ea0`): WGS reaches 57.94 Mb paternal NGA50 (99.58% ref coverage, 0 MQ20 structural flags) and 66.11 Mb maternal NGA50 (99.08% ref coverage, 11 total `asm5` structural flags vs 78 for hifiasm 0.25.0) in 3.22 h (1.61x faster than hifiasm 0.25.0's 5.18 h) at 62.86 GiB peak RAM (1.89x lower than hifiasm 0.25.0's 118.99 GiB and 25.3% lower than CARINA v1.0.0's 84.13 GiB). On paired real-parent HG002 chr20 Trio (30 CPUs), final v1.2.0 runs 19.5% faster (274.2 vs 340.5 s), cuts peak RAM 20.6% (3.64 to 2.89 GiB), lifts diploid adjusted QV to 67.38, and passes 4/4 bit-exact 50%-RC invariance. On paired HG002 chr20 Real Hi-C, collinear allelic-share weighting moves 6.7 Mb from haplotype 1 to haplotype 2 so both copies match the true chromosome lengths (66.2 and 67.2 Mb vs 72.9 and 60.5 Mb in v1.1.0; true lengths 67.0 and 66.1 Mb), shifting per-haplotype Hamming rates from 0.451% / 2.033% to 0.577% / 1.443% (1,994 to 1,984 total wrong-haplotype markers; combined 1.015% to 1.010%) and switch rates from 0.141% / 0.276% to 0.174% / 0.201% (193 to 197 H2 switches), while cutting peak RAM 27.1% (2.87 to 2.09 GiB) and keeping H1 at 64.06 Mb (97% of the chromosome) with 4/4 bit-exact shuffled-mate null parity.
+| Benchmark | Primary N50 | Phasing (W / H) | Base Quality (QV) | Wall | Peak RAM |
+|---|---:|---|---:|---:|---:|
+| v1.3.0 Real-Parent Trio (chr20) | 36.532 Mb | W 0.123% / 0.124%, H 0.073% / 0.073% | 67.19 | 200.20 s | 2.853 GiB |
+| v1.3.0 Real Hi-C (chr20, 100%) | 64.862 Mb | W 0.170% / 0.195%, H 0.561% / 1.435% | — | 161.87 s | 2.056 GiB |
+| v1.3.0 Real-Parent Trio (chr1, 32 CPUs) | 145.813 Mb | W 0.111% / 0.173%, H 0.068% / 0.112% | 63.548 | 754.06 s | 6.385 GiB |
+| v1.3.0 Human ONT (chr20, 3.51 Gb, unpaired*) | 27.828 Mb | Unphased ONT-only (pri/h1 NG50 34.09 / 33.41 Mb, h2 12.46 Mb, 0 false joins [100 kb rule], 99.46% complete) | 25.25 (T2T) | 754.67 s | 7.016 GiB |
 
-## How CARINA Works
+*Unphased ONT-only row (26% / 24% wrong-parent markers without parental or Hi-C reads; v1.2.0 did not finish within 3,600 s in an earlier 30-vCPU run). On chr20 Real Hi-C (matched 30-vCPU run: 213.80 to 161.87 s, 2.087 to 2.056 GiB), one contig spans 97% of the chromosome (64.06 Mb of 66.07 Mb) across 100%, 50%, and 25% Hi-C depths with balanced haplotypes (66.24 / 67.20 Mb) and 3/3 bit-exact shuffled-mate nulls. On chr20 1-flowcell human ONT (3.51 Gb), v1.3.0 finishes in 754.67 s at 7.016 GiB (27.828 Mb primary N50, 34.09 / 33.41 Mb NG50, 0 false joins, 99.46% diploid k-mer completeness, 25.25 T2T-HG002v1.1 31-mer QV), whereas v1.2.0 exceeded 3,600 s in earlier profiling (unpaired capability row). On full 3.1 Gb human HG002 Real-Parent Trio WGS (32 CPUs, recorded on a pre-v1.2.0 build), CARINA achieves 90.00 Mb primary N50, 57.94 / 66.11 Mb collinear-block NGA50, 69.37 read QV, and 62.86 GiB peak RAM (1.89x lower than hifiasm 0.25.0's 118.99 GiB).
 
-1. **Sequence-only self-calibration:** CARINA estimates homopolymer-compressed error rates from the lowest-peak k-mer spectrum valley, read-length classes, and per-component coverage directly from raw sequences without trusting FASTQ Phred headers.
-2. **Strand-symmetric local-convergence error correction:** Reads are canonicalized and corrected using a likelihood two-rate mixture split over informative sites, run-length-aware alignment tie-breaking, and local convergence (`n_changed^2 > n_voters`) with no fixed round cap.
-3. **Per-component copy-number flow, phasing, and latent pore-strand polishing:** Disk-sharded overlap discovery feeds a convex-kink minimum-cost copy-number flow model that counts each multi-coverage chromosome or organelle at its own depth, uniform monotone per-contig filtering, collinear allelic-share Hi-C / Trio / ultra-long phasing, and an unsupervised thread-deterministic pore-strand error model with a zero-constant Leave-One-Out predictive likelihood gate.
+## Null Calibration, Determinism, & Hardening
 
-## Null Controls and Determinism
+- **5/5 Mandatory Null Classes (0 false calls):** Depth-skew null (0 false contigs), row/column shuffle + all-RC + 50%-RC invariance (0 flips across 8 real controls), deterministic seed-free execution (1t == 4t == 8t bit-exact on both strand-asymmetric ONT and diploid HiFi), Trio parental role-swap symmetry (0 diffs), and structureless pure-noise nulls at 100k / 500k / 2,000k bp + 3/3 chr20 shuffled-mate Hi-C nulls (0 false contigs, 4/4 bit-exact).
+- **8/8 Structural Stress Suite & Contamination Stall Cure:** All 8 structural fault classes pass cleanly, monotone low-copy plasmid recovery preserves 3/3 and 4/4 circular replicons at 7% chromosome depth, and 100x 1.5 Mb chromosome + 1x 6 Mb foreign ONT yields an exact 1,500,000 bp circular chromosome (0 base errors) plus 121 kb in 2 small foreign contigs, finishing in 18.26 s at 1.56 GiB on 30 threads (303 s on 2 threads, vs v1.2.0 failing to finish within 1,500 s on 2 threads).
+- **Known Limitations & Honest Tradeoffs vs v1.2.0:**
+  - On multiplexed 675x *V. cholerae* ONT containing cross-barcode foreign molecules, monotone low-copy replicon preservation keeps cross-barcode molecules alongside the two *V. cholerae* chromosomes (8 to 12 contigs, whole-file `-f 0` QV 43.18 to 31.82) while cutting runtime 5.15x (1,633 s to 317 s) and RAM 2.0x (8.61 to 4.34 GiB).
+  - On HG002 chr20 Real-Parent Trio, H1 N50 splits at one break (23.26 to 12.74 Mb), while Primary N50 (36.53 Mb), H2 N50 (35.15 Mb), and All N50 (25.85 Mb) hold unchanged while wall time drops 2.06x (412 s to 200 s) and H1 switch/Hamming improve.
+  - On *D. melanogaster* F1 HiFi, peak RAM rises modestly (6.41 to 7.48 GiB; `-f 0` QV 55.95 to 55.34) while wall time drops 1.75x (1,176 s to 672 s) and Primary N50 rises from 20.87 to 21.68 Mb.
+  - On *L. monocytogenes* ONT, one small secondary contig appears (1 to 2 contigs, QV Inf to 74.84, N50 2.94 Mb unchanged) while wall time drops 1.67x (347 s to 208 s) and RAM drops 25% (3.31 to 2.49 GiB).
+  - See `C3_CONSTANT_AUDIT.md` for the complete mechanical audit of all 285 named C++ constants.
 
-- **Depth skew null:** 30x chromosome + 300x plasmid recovers both exact circular replicons with zero spurious contigs; 100x chromosome + 1, 2, or 3 independent 7x circular plasmids recovers 100% of all circular replicons.
-- **Read-order shuffle, 100% RC, and 50% RC invariance:** Bit-exact identical assemblies under read-order permutation, global 100% reverse-complement, and independent per-read 50% reverse-complement across all 8 tested real HiFi, ONT, hybrid, and Trio controls.
-- **Deterministic core:** Zero random number generators in the assembly path; multi-thread runs (1/4/16 threads in the determinism suite, 1/2/4/8 threads on strand-asymmetric nanopore unit tests using fixed-point `mol_llr_fp`, and 1–7 threads on mixed-strain and multi-depth controls) produce bit-exact identical SHA-256 outputs.
-- **Role-swap invariance:** Bit-exact identical assemblies under parental Trio database swap (`hap1 <-> hap2` exact swap), Hi-C mate swap, and Illumina R1/R2 mate swap.
-- **Structureless nulls:** Pure random DNA at 100 kb, 500 kb, and 2 Mb emits 0 contigs, and real HG002 chr20 shuffled-mate Hi-C produces 4/4 bit-exact identical output files to HiFi-only.
+## License & Citation
 
-## Known Limitations
-
-- **Modest wall-time trade for half-RAM streaming and latent pore-strand polishing:** On *S. cerevisiae* ONT (381 vs 254 s), *E. coli* ONT (266 vs 204 s), *C. elegans* (405 vs 381 s), *D. melanogaster* (1,308 vs 1,188 s), and Illumina PE (62.6 vs 47.9 s and 91.2 vs 70.6 s), v1.2.0 trades modest wall time for 1.17x to 3.98x lower peak RAM and higher base quality.
-- **Multiplexed ONT cross-barcode DNA:** Because v1.2.0's lowest-peak spectrum valley preserves real low-depth replicons alongside deep chromosomes, a 27x cross-barcode foreign molecule present in the multiplexed *V. cholerae* 675x ONT FASTQ is assembled as a separate contig (lowering whole-file `-f 0` QV against *V. cholerae* Illumina reads while both *V. cholerae* chromosomes remain QV Inf on ONT and QV 66.58 / Inf on hybrid).
-- **HG002 whole-genome NGA50 & Hamming vs incumbents, and chr20 Hi-C haplotype 2:** On full 3.1-Gb HG002 WGS†, hifiasm 0.25.0 retains ~3% longer haplotype NGA50 (59.9 / 68.1 vs 57.9 / 66.1 Mb) and lower wrong-haplotype marker rates (0.217% / 0.137% vs 0.272% / 0.156%; CARINA v1.0.0 also holds lower wrong-haplotype rates at 0.084% / 0.082%), while CARINA v1.2.0† leads on peak RAM (62.86 vs 118.99 GiB), runtime (3.22 vs 5.18 h), structural errors (11 vs 78), switch error, and T2T QV. On chr20 Hi-C, one haplotype 1 contig spans 97% of the chromosome (64.06 Mb of 66.07 Mb, 2.09 GiB RAM) and both haplotypes now match the true chromosome lengths (66.2 and 67.2 Mb), while haplotype 2 remains partially fragmented across the pericentromeric repeat (14.00 Mb N50).
-- **Unaligned BAM inputs:** Passing FASTQ/FASTA directly is recommended for large multi-Gb genomes.
-
-## Citation & License
-
-MIT License — Copyright (c) 2026 Alexander Tarashansky, OpenEvidence. See `CITATION.cff` and `C3_CONSTANT_AUDIT.md` for citation metadata and the complete constant inventory.
+MIT License (Copyright (c) 2026 Alexander Tarashansky, OpenEvidence). See `CITATION.cff` for citation metadata.

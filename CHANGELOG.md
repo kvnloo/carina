@@ -2,6 +2,26 @@
 
 All notable changes to CARINA. Numbers come from the README and release notes of each version.
 
+## v1.3.0 (2026-12-28)
+
+### Added
+- **Parallel Gzip / FASTA / FASTQ / BAM Reader (`gz_reader.hpp`, `read_files.hpp`, `tests/test_v10_gz_reader.cpp`):** Multi-threaded portable C++20 + zlib reader (`441/441` zlib-exact test cases) with asynchronous read-while-packing in `carina_ext_store.hpp` and parallel short-read loading in `carina_short_multik.hpp`.
+- **Canonical 192x Poisson Thinning & Continuous Poisson EC Learning (`hap_ec.hpp`, `kmer_spectrum.hpp`):** Strand-symmetric `50%`-RC-invariant thinning guarded on both `modal_cov` and `solid_q25_cov`, paired with continuous raw-spectrum initial-error Poisson read sampling (`base_learn` scaling inversely with `init_eps`).
+- **Monotone Lyapunov `CopyFlowModel` Termination (`copy_flow.hpp`):** Exact profile-cost monotone stopping in `stand_still()` and `refine()` plus `one_scale()` guard in `at_one_depth()`, guaranteeing finite convergence and curing the 2-cycle stall on high-depth chromosomes beside 1x foreign ONT contamination (100x 1.5 Mb chromosome + 1x 6 Mb foreign ONT yields an exact 1,500,000 bp circular chromosome with 0 base errors plus 121 kb in 2 small foreign contigs, finishing in 18.26 s at 1.56 GiB on 30 threads and 303 s on 2 threads vs v1.2.0 not finishing within 1,500 s), backed by permanent unit test `test_high_depth_chromosome_beside_1x_fragmented_junk_terminates`.
+- **Multi-Core `CopyFlow`, Exact `SiteLaw` Upper Bounds, AVX2 `ReadChoice`, Zero-Alloc OVL Pass-1, & 8-Byte Wavefront Myers (`copy_flow.hpp`, `site_law.hpp`, `read_choice.hpp`, `ovl_graph.hpp`, `edit_band.hpp`, `edit_distance.hpp`, `read_consensus.hpp`, `shown_versions.hpp`):** Largest-first `schedule(dynamic, 1)` + dirty-component skip in `WalkSolver::solve`, 1–2 GiB bounded `ReadChoice` streaming tiles with bit-exact AVX2/scalar SplitMix64, zero-allocation OVL Pass-1 containment precheck, 256-run spatial `nearest_place_dist` prefilter, frozen-EM `shown_versions.hpp` (`1t == 4t == 8t` bit-exact), and `length_places.hpp` empty-gap early exit with `last_bases_` repeat-finder caching.
+- **1x-Anchored 0-Mismatch Illumina PE Super-Read Merger & Multi-Scale DAG Gap Closer (`carina_short_multik.hpp`):** Cuts *V. cholerae* PE contigs 34% (`682 -> 449`), lifts QV `+2.48` (`30.46 -> 32.94`), and cuts PE RAM 29%–38% (`2.30 / 1.82 GiB`), while preserving minor-strain recovery (`0.9949` at 30x beside 170x).
+
+### Fixed
+- **Missing-Overlap Conflict Guard (`string_graph.hpp`):** Preserves strong parental/read conflict `|lcis| > join_bar` at missing-overlap crossings and restricts centered Hi-C tie-breaking to pairs where both continuations exist.
+- **Unsampled-Strand Fallback & Weighted E-Step LOO (`origin.hpp`, `shown_versions.hpp`):** Treated absent strands in `origin::allelic_shares` as unsampled strictly when `stride > 1 && 0 < count < stride`, and matched weighted E-step LOO subtraction in `VersionLaw::learn()`.
+
+### Performance & Quality Highlights (Paired `c3d-standard-30` vs `v1.2.0`)
+- *V. cholerae* 675x ONT: **1633.3 s -> 317.0 s** (5.15x faster), RAM **8.61 -> 4.34 GiB**.
+- Human HG002 chr20 1-flowcell ONT (3.51 Gb, unpaired unphased ONT-only; exceeded 3,600 s in earlier v1.2.0 profiling): **754.7 s** at **7.02 GiB** (`pri/h1 NG50 34.09 / 33.41 Mb`, `h2 N50 12.46 Mb`, `0` false joins (100 kb rule), `99.46%` complete).
+- *S. cerevisiae* ONT: **383.9 s -> 232.1 s** (1.65x faster), RAM **3.46 -> 1.55 GiB** (2.23x less RAM).
+- *D. melanogaster* F1 HiFi: **1175.9 s -> 672.4 s** (1.75x faster), N50 **20.87 -> 21.68 Mb**.
+- Human HG002 chr20 Trio: **412.3 s -> 200.2 s** (2.06x faster); chr20 Real Hi-C (matched 30-vCPU): **213.8 s -> 161.9 s** (1.32x faster, `2.09 -> 2.06 GiB`, all 4 `W/H` improved); chr1 Real-Parent Trio (250 Mb, separate 32-CPU containers; 1.13x vs earlier pre-v1.2.0 build's 848.8 s): **1092.5 s -> 754.1 s** (1.45x faster, 0 paternal structural flags, QV **63.55**).
+
 ## v1.2.0 (2026-12-27)
 
 ### Major Highlights

@@ -501,7 +501,12 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Clone raw 2-bit backing file for EC working store (preserving raw_store on disk for polishing)
+        // Canonical Poisson thinning for ultra-deep (>224x) libraries, then clone raw 2-bit backing file for EC working store.
+        if (!carina::v10::maybe_poisson_thin_raw_store(raw_store, tmp_dir + "/raw_reads.2bit", tmp_dir + "/raw_thinned.2bit", ext_spec.modal_cov, (double)ext_spec.solid_q25_cov)) {
+            raw_store.close_mapping();
+            cleanup_tmp();
+            return 2;
+        }
         carina_ext::PackedReadStore ec_store;
         if (!raw_store.clone_to(tmp_dir + "/ec_init.2bit", ec_store, true)) {
             raw_store.close_mapping();
@@ -579,6 +584,7 @@ int main(int argc, char** argv) {
         std::vector<carina::v10::OvlEdge>().swap(ovl_res.dovetails);
         std::vector<carina::v10::RepulsivePair>().swap(ovl_res.repulsive_pairs);
         decltype(ovl_res.containers)().swap(ovl_res.containers);
+        carina::trim_heap();
         if (!ul_hic_ok) {
             raw_store.close_mapping();
             cleanup_tmp();
@@ -620,6 +626,7 @@ int main(int argc, char** argv) {
         }
         std::vector<carina::v10::GfaSeg>().swap(asm_out.gfa_segs);
         std::vector<carina::v10::GfaLink>().swap(asm_out.gfa_links);
+        carina::trim_heap();
 
         // Stage D: CARINA v1.0 PSV-Aware Layout-Anchored Polishing ONCE on all_contigs
         struct SubsetRef {
@@ -750,7 +757,8 @@ int main(int argc, char** argv) {
                 asm_out.all_contigs, raw_store, n_threads,
                 ext_spec.emp_eps_hpc,
                 &contig_hap, lay_ptr, &ovl_res, 0ULL, &contig_flipped,
-                {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true}
+                {&short_store, short_store.empty() ? 0.0 : carina::v10::estimate_hpc_spectrum_from_store(short_store, n_threads).emp_eps_hpc, true},
+                tmp_dir
             );
             std::vector<carina::v10::ContigLayout>().swap(asm_out.all_layouts);
             for (auto& p : joins) {

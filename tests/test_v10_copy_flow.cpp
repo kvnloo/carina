@@ -1641,6 +1641,85 @@ static void test_overflow_underflow_and_limit_guards() {
     }
 }
 
+
+static void test_high_depth_chromosome_beside_1x_fragmented_junk_terminates() {
+    // Mutant-proved against v1.2.0 (533ed1b3): stalls indefinitely (>15s) in stand_still()
+    // without monotone Lyapunov profile-cost stopping; finishes in <1s on v1.3.0.
+    // Uses portable std::mt19937_64 integer modulo draws only (libstdc++ & libc++ identical).
+    std::mt19937_64 rng(19);
+    CopyFlowInput in;
+    in.read_length = 10000.0;
+    CopyFlowUnit chr;
+    chr.length = 150.0;
+    chr.total = 100.0;
+    chr.n_own = 15000;
+    in.units.push_back(chr);
+    CopyFlowEdge loop;
+    loop.a = 0; loop.b = 0; loop.overlap = 0.4;
+    in.edges.push_back(loop);
+    CopyFlowEdge loop_rc;
+    loop_rc.a = 1; loop_rc.b = 1; loop_rc.overlap = 0.4;
+    in.edges.push_back(loop_rc);
+
+    const int nu = 180;
+    uint64_t total_reads = 15000;
+    for (int i = 0; i < nu; ++i) {
+        CopyFlowUnit u;
+        u.length = 1.5 + 0.05 * (double)(rng() % 50);
+        u.total = 1.0 + 0.5 * (double)(rng() % 4);
+        u.n_own = 1 + (int)(rng() % 3);
+        in.units.push_back(u);
+        total_reads += (uint64_t)u.n_own;
+    }
+    const int ne = 53;
+    std::vector<std::pair<int, int>> seen_e;
+    for (int e = 0; e < ne; ++e) {
+        const int ua = 1 + (int)(rng() % nu);
+        const int ub = 1 + (int)(rng() % nu);
+        if (ua == ub) continue;
+        const int sa = (int)(rng() & 1u), sb = (int)(rng() & 1u);
+        const int a = 2 * ua + sa, b = 2 * ub + sb;
+        const int ra = b ^ 1, rb = a ^ 1;
+        auto has = [&](int x, int y) {
+            return std::find(seen_e.begin(), seen_e.end(), std::make_pair(x, y)) != seen_e.end();
+        };
+        if (has(a, b) || has(ra, rb)) continue;
+        const double ov = 0.2 + 0.05 * (double)(rng() % 8);
+        CopyFlowEdge ed; ed.a = a; ed.b = b; ed.overlap = ov;
+        in.edges.push_back(ed); seen_e.push_back({a, b});
+        if (ra != a || rb != b) {
+            CopyFlowEdge rc; rc.a = ra; rc.b = rb; rc.overlap = ov;
+            in.edges.push_back(rc); seen_e.push_back({ra, rb});
+        }
+    }
+    const int nc = 40;
+    for (int c = 0; c < nc; ++c) {
+        ReadClass rc;
+        rc.beg = (uint32_t)in.members.size();
+        rc.n_reads = 1u + (uint32_t)(rng() % 4);
+        const int m = 2 + (int)(rng() % 3);
+        for (int k = 0; k < m; ++k) {
+            const int u = 1 + (int)(rng() % nu);
+            bool seen = false;
+            for (uint32_t p = rc.beg; p < in.members.size(); ++p) {
+                if (in.members[p] == u) seen = true;
+            }
+            if (!seen) in.members.push_back(u);
+        }
+        rc.end = (uint32_t)in.members.size();
+        rc.n_own = 1u;
+        if (rc.end > rc.beg) {
+            in.classes.push_back(rc);
+            total_reads += rc.n_reads;
+        }
+    }
+    in.n_reads = total_reads;
+    const CopyFlowSolution sol = CopyFlowModel(in, 2).solve();
+    check(sol.n_rounds > 0 && sol.n_rounds < 64, "100x chr + 1x junk terminates cleanly in finite rounds");
+    check(sol.walks.copies[0] == 1, "100x chromosome kept at 1 copy beside 1x junk");
+    check(sol.depth > 60.0 && sol.depth < 140.0, "100x chromosome depth preserved beside 1x junk");
+}
+
 int main() {
     test_solver_is_exact();
     test_solver_starts_from_the_last_solution();
@@ -1695,6 +1774,7 @@ int main() {
     test_haploid_primary();
     test_walk_relocation_and_flow_bounds();
     test_overflow_underflow_and_limit_guards();
+    test_high_depth_chromosome_beside_1x_fragmented_junk_terminates();
     std::cout << (g_failed ? "FAILED " + std::to_string(g_failed) : std::string("ALL PASS")) << "\n";
     return g_failed ? 1 : 0;
 }

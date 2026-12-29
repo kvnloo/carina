@@ -229,29 +229,51 @@ public:
     // How much more likely (nats) are the reads b at one place if those at another place, a, tell copies apart? `rate`: of
     // every read, ln of its error rate against the mean. Not worked out where it cannot be more than `needed`.
     double fits(const AlleleReads& a, const AlleleReads& b, const std::vector<double>& rate, double needed) const {
-        const size_t words = rate.size() / 64 + (rate.size() % 64 != 0);
+        const size_t words = (rate.size() + 63u) >> 6;
         int n = 0, k = 0, in = 0, both = 0; // reads over both places; of these with allele b, with a, and with both
-        for (size_t w = 0; w < words; ++w) {
-            const uint64_t over = a.over[w] & b.over[w], with = b.with[w] & over;
-            n += ones(over);
-            k += ones(with);
-            in += ones(a.with[w] & over);
-            both += ones(a.with[w] & with);
+        if (words == 1u) {
+            const uint64_t over = a.over[0] & b.over[0], with = b.with[0] & over;
+            n = ones(over);
+            k = ones(with);
+            in = ones(a.with[0] & over);
+            both = ones(a.with[0] & with);
+        } else {
+            for (size_t w = 0; w < words; ++w) {
+                const uint64_t over = a.over[w] & b.over[w], with = b.with[w] & over;
+                n += ones(over);
+                k += ones(with);
+                in += ones(a.with[w] & over);
+                both += ones(a.with[w] & with);
+            }
         }
         const int out = n - in, rest = k - both;
         if (k == 0 || k == n || in == 0 || out == 0) return -HUGE_VAL;
         auto wrong = [&](int m, int all) { return (double)m * wrong_ + (double)(all - m) * right_; };
-        const double same = std::max(wrong(in - both + rest, n), wrong(both + out - rest, n)) - std::log(2.0);
+        constexpr double kLn2 = 0.69314718055994530942;
+        constexpr double kLn8 = 2.07944154167983592825;
+        const double same = std::max(wrong(in - both + rest, n), wrong(both + out - rest, n)) - kLn2;
         // or b splits one side of a further: allele b, or the other one, is found on that side only
         const double inside = std::max(wrong(rest, out), wrong(out - rest, out)) + share(both, in), outside = std::max(wrong(both, in), wrong(in - both, in)) + share(rest, out);
-        const double related = std::max(same, std::max(inside, outside) - std::log(8.0));
+        const double related = std::max(same, std::max(inside, outside) - kLn8);
         const bool turned = 2 * k > n; // here most reads show what fewer do elsewhere
         if (!turned && !(related + b.rare > needed)) return -HUGE_VAL;
         const AlleleCounts c{(uint16_t)(turned ? n - k : k), (uint16_t)n, turned ? 0.0f : b.doubt, b.kind};
+        const double av = any_variant(c.shown, c.reads);
+        // Exact mathematical upper bound (`either(X, av) >= av` and `by_errors >= log1p(-some_) + kind_ + error(c) - ln(2)`):
+        if (!(related - av > needed)) return -HUGE_VAL;
+        const double oos = on_one_strand(turned ? in - both : both);
+        const double err_floor = log1p_neg_some_ + kind_[c.kind] + error(c) - kLn2 + oos;
+        if (!(related - err_floor > needed)) return -HUGE_VAL;
         double bad = -b.mean * (double)c.shown;
-        for (size_t w = 0; w < words; ++w)
-            for (uint64_t left = (turned ? ~b.with[w] : b.with[w]) & a.over[w] & b.over[w]; left; left &= left - 1) bad += rate[w * 64 + (size_t)std::countr_zero(left)];
-        return related - either(by_errors(c, bad, b.mean) + on_one_strand(turned ? in - both : both), any_variant(c.shown, c.reads));
+        if (words == 1u) {
+            for (uint64_t left = (turned ? ~b.with[0] : b.with[0]) & a.over[0] & b.over[0]; left; left &= left - 1)
+                bad += rate[(size_t)std::countr_zero(left)];
+        } else {
+            for (size_t w = 0; w < words; ++w)
+                for (uint64_t left = (turned ? ~b.with[w] : b.with[w]) & a.over[w] & b.over[w]; left; left &= left - 1)
+                    bad += rate[w * 64 + (size_t)std::countr_zero(left)];
+        }
+        return related - either(by_errors(c, bad, b.mean) + oos, av);
     }
     // Of two alleles of a place that the reads of one copy show: does a read keep its own? If errors explain the other one
     // better, or if its own is a variant.
@@ -283,7 +305,7 @@ private:
     std::vector<Others> by_chance_{{1.0, 0.25, 0.25, 0.25}}; // for errors of so many reads, or more
     std::array<double, 4> have_{0.0, 0.25, 0.25, 0.5}; // shares of the variants with others that have 1, 2, or more
     std::array<double, SiteCounts::kKinds> kind_{};    // ln of how much commoner than others errors of a kind are
-    double wrong_ = 0.0, right_ = 0.0;                 // ln of the mean rate of errors, and of the rest
+    double wrong_ = 0.0, right_ = 0.0, log1p_neg_some_ = 0.0; // ln of the mean rate of errors, and of the rest
     double errors_per_run_ = 0.0;                      // that no other read shares
     // For every k of n reads, ln of the chance that a given set of these shows an allele: an error; a variant with others in reach;
     // one without; any variant. And if any share at all is as likely as any other.
@@ -342,7 +364,7 @@ private:
 
     // Either the place is one where reads err alike as often as the law has it; or each of these reads has an error of its own there, as
     // it has anywhere at its rate. Where nearly all reads are accurate, only that tells how often two noisy ones show the same.
-    double by_errors(const AlleleCounts& c, double bad, double mean) const { return std::log1p(-some_) + kind_[c.kind] + either(error(c) + on(bad), (double)c.doubt + bad + (double)c.shown * (mean + wrong_)); }
+    double by_errors(const AlleleCounts& c, double bad, double mean) const { return log1p_neg_some_ + kind_[c.kind] + either(error(c) + on(bad), (double)c.doubt + bad + (double)c.shown * (mean + wrong_)); }
     double linked(int k, int n) const { return of(linked_, k, n, [&] { return some_ * variants_(k, n); }); }
     double alone(int k, int n) const { return of(lone_, k, n, [&] { return without_others(paired_(k, n)) / places_; }); }
     double any_variant(int k, int n) const { return of(any_variant_, k, n, [&] { return some_ * variants_(k, n) + without_others(paired_(k, n)) / places_; }); }
@@ -374,10 +396,18 @@ private:
     static double on(double bad) { return either(bad, 0.0) - std::log(2.0); }
     // Errors at two places, of which `both` reads show both. Many errors are made on one strand only, so that half of the reads cannot
     // show them; if both are, and on the same one, every read that shows the first is twice as likely to show the other.
-    static double on_one_strand(int both) { return either(std::log(2.0) * (double)both - std::log(2.0), 0.0) - std::log(2.0); }
+    static double on_one_strand(int both) {
+        static const auto tbl = [] {
+            std::array<double, 256> a{};
+            for (int i = 0; i < 256; ++i) a[(size_t)i] = either(std::log(2.0) * (double)i - std::log(2.0), 0.0) - std::log(2.0);
+            return a;
+        }();
+        return (both >= 0 && both < 256) ? tbl[(size_t)both] : (either(std::log(2.0) * (double)both - std::log(2.0), 0.0) - std::log(2.0));
+    }
     void tabulate() {
         wrong_ = std::log(errors_.mean());
         right_ = std::log1p(-errors_.mean());
+        log1p_neg_some_ = std::log1p(-some_);
         error_ = errors_.table(reads_);
         linked_ = variants_.table(reads_);
         lone_ = without_others(reads_);

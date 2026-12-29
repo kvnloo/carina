@@ -1428,21 +1428,71 @@ struct StringGraphEngine {
         std::vector<Holder> pool;
         std::vector<std::pair<uint32_t, uint32_t>> sets;
         const auto& cont = ovl.containers;
-        for (size_t k = 0; k < cont.size(); ) {
-            const uint32_t r = cont[k].read, beg = (uint32_t)pool.size();
-            for (; k < cont.size() && cont[k].read == r; ++k) if (unit_of_read[cont[k].in] >= 0) pool.push_back(holder(cont[k].in, (int32_t)cont[k].middle));
-            if (!ovl.is_contained[r]) { pool.resize(beg); continue; }
-            if (pool.size() == beg) continue;
-            // A unitig may hold it twice.
-            std::sort(pool.begin() + beg, pool.end(), [](const Holder& a, const Holder& b) { return std::tie(a.unit, a.stands_in) < std::tie(b.unit, b.stands_in); });
-            pool.erase(std::unique(pool.begin() + beg, pool.end(), [](const Holder& a, const Holder& b) { return a.unit == b.unit; }), pool.end());
-            std::sort(pool.begin() + beg, pool.end(), less);
-            sets.push_back({beg, (uint32_t)pool.size()});
+        const int pnt = std::min<int>(std::max(1, n_threads), 32);
+        std::vector<size_t> c_split((size_t)pnt + 1u, 0u);
+        for (int t = 1; t < pnt; ++t) {
+            size_t pos = ((size_t)t * cont.size()) / (size_t)pnt;
+            while (pos < cont.size() && pos > 0u && cont[pos].read == cont[pos - 1u].read) ++pos;
+            c_split[(size_t)t] = pos;
+        }
+        c_split[(size_t)pnt] = cont.size();
+        std::vector<std::vector<Holder>> tl_pool((size_t)pnt);
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> tl_sets((size_t)pnt);
+        #pragma omp parallel for num_threads(pnt) schedule(static, 1)
+        for (int t = 0; t < pnt; ++t) {
+            auto& lp = tl_pool[(size_t)t];
+            auto& ls = tl_sets[(size_t)t];
+            for (size_t k = c_split[(size_t)t]; k < c_split[(size_t)t + 1u]; ) {
+                const uint32_t r = cont[k].read;
+                if (!ovl.is_contained[r]) {
+                    while (k < c_split[(size_t)t + 1u] && cont[k].read == r) ++k;
+                    continue;
+                }
+                const uint32_t beg = (uint32_t)lp.size();
+                for (; k < c_split[(size_t)t + 1u] && cont[k].read == r; ++k) {
+                    if (unit_of_read[cont[k].in] >= 0) lp.push_back(holder(cont[k].in, (int32_t)cont[k].middle));
+                }
+                if (lp.size() == beg) continue;
+                std::sort(lp.begin() + (ptrdiff_t)beg, lp.end(), [](const Holder& a, const Holder& b) { return std::tie(a.unit, a.stands_in) < std::tie(b.unit, b.stands_in); });
+                lp.erase(std::unique(lp.begin() + (ptrdiff_t)beg, lp.end(), [](const Holder& a, const Holder& b) { return a.unit == b.unit; }), lp.end());
+                std::sort(lp.begin() + (ptrdiff_t)beg, lp.end(), less);
+                ls.push_back({beg, (uint32_t)lp.size()});
+            }
+        }
+        size_t tot_p = 0, tot_s = 0;
+        for (int t = 0; t < pnt; ++t) { tot_p += tl_pool[(size_t)t].size(); tot_s += tl_sets[(size_t)t].size(); }
+        pool.reserve(tot_p);
+        sets.reserve(tot_s);
+        for (int t = 0; t < pnt; ++t) {
+            const uint32_t base_off = (uint32_t)pool.size();
+            pool.insert(pool.end(), tl_pool[(size_t)t].begin(), tl_pool[(size_t)t].end());
+            std::vector<Holder>().swap(tl_pool[(size_t)t]);
+            for (const auto& pr : tl_sets[(size_t)t]) sets.push_back({pr.first + base_off, pr.second + base_off});
+            std::vector<std::pair<uint32_t, uint32_t>>().swap(tl_sets[(size_t)t]);
         }
         auto order = [&](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
             return std::lexicographical_compare(pool.begin() + a.first, pool.begin() + a.second, pool.begin() + b.first, pool.begin() + b.second, less);
         };
-        std::sort(sets.begin(), sets.end(), order);
+        if (pnt > 1 && sets.size() >= 16384u) {
+            std::vector<size_t> s_off((size_t)pnt + 1u, 0u);
+            for (int t = 0; t <= pnt; ++t) s_off[(size_t)t] = ((size_t)t * sets.size()) / (size_t)pnt;
+            #pragma omp parallel for num_threads(pnt) schedule(static, 1)
+            for (int t = 0; t < pnt; ++t) std::sort(sets.begin() + (ptrdiff_t)s_off[(size_t)t], sets.begin() + (ptrdiff_t)s_off[(size_t)t + 1u], order);
+            std::vector<std::pair<uint32_t, uint32_t>> stmp(sets.size());
+            for (int step = 1; step < pnt; step *= 2) {
+                const int n_pairs = (pnt + 2 * step - 1) / (2 * step);
+                #pragma omp parallel for num_threads(pnt) schedule(dynamic, 1)
+                for (int p = 0; p < n_pairs; ++p) {
+                    const int i = p * 2 * step;
+                    const size_t l = s_off[(size_t)i], m = s_off[(size_t)std::min(pnt, i + step)], r = s_off[(size_t)std::min(pnt, i + 2 * step)];
+                    if (m < r) std::merge(sets.begin() + (ptrdiff_t)l, sets.begin() + (ptrdiff_t)m, sets.begin() + (ptrdiff_t)m, sets.begin() + (ptrdiff_t)r, stmp.begin() + (ptrdiff_t)l, order);
+                    else std::copy(sets.begin() + (ptrdiff_t)l, sets.begin() + (ptrdiff_t)r, stmp.begin() + (ptrdiff_t)l);
+                }
+                sets.swap(stmp);
+            }
+        } else {
+            std::sort(sets.begin(), sets.end(), order);
+        }
         for (size_t k = 0; k < sets.size(); ) {
             ReadClass c;
             c.beg = (uint32_t)in.members.size();
@@ -1452,31 +1502,89 @@ struct StringGraphEngine {
             while (k < sets.size() && !order(sets[first], sets[k])) { ++c.n_reads; ++k; }
             in.classes.push_back(c);
         }
-        in.contradicted_by = [this, &uid_of, unit_of_read = std::move(unit_of_read)](size_t u) {
-            const UnitigNode& U = unitigs[(size_t)uid_of[u]];
-            std::vector<std::pair<size_t, double>> in_units;
+        // Precompute immutable contradicted_by lists once in parallel (eliminates 9M+ repeated sort/malloc calls across CopyFlow rounds!).
+        auto contra_cache = std::make_shared<std::vector<std::vector<std::pair<size_t, double>>>>(uid_of.size());
+        #pragma omp parallel num_threads(pnt)
+        {
             std::vector<int32_t> units;
-            for (int32_t nd : U.onodes) for (uint32_t k = rival_off[(size_t)(nd >> 1)]; k < rival_off[(size_t)(nd >> 1) + 1]; ++k) units.push_back(unit_of_read[local2global[(size_t)rivals[k]]]);
-            std::sort(units.begin(), units.end());
-            const double reads = std::max(0.0, (double)U.mean_tot_depth - (double)U.mean_compat) / std::max(1.0, (double)units.size()); // that one of these stands for
-            for (int32_t v : units) {
-                if (v < 0) continue;
-                if (in_units.empty() || in_units.back().first != (size_t)v) in_units.push_back({(size_t)v, 0.0});
-                in_units.back().second += reads;
+            #pragma omp for schedule(dynamic, 64)
+            for (size_t u = 0; u < uid_of.size(); ++u) {
+                const UnitigNode& U = unitigs[(size_t)uid_of[u]];
+                units.clear();
+                for (int32_t nd : U.onodes) {
+                    for (uint32_t k = rival_off[(size_t)(nd >> 1)]; k < rival_off[(size_t)(nd >> 1) + 1]; ++k) {
+                        units.push_back(unit_of_read[local2global[(size_t)rivals[k]]]);
+                    }
+                }
+                if (units.empty()) continue;
+                std::sort(units.begin(), units.end());
+                const double reads = std::max(0.0, (double)U.mean_tot_depth - (double)U.mean_compat) / std::max(1.0, (double)units.size());
+                auto& in_units = (*contra_cache)[u];
+                for (int32_t v : units) {
+                    if (v < 0) continue;
+                    if (in_units.empty() || in_units.back().first != (size_t)v) in_units.push_back({(size_t)v, 0.0});
+                    in_units.back().second += reads;
+                }
             }
-            return in_units;
-        };
-        in.same = [this, &uid_of, mean_len](size_t p, size_t q, double length) {
+        }
+        in.contradicted_by = [contra_cache](size_t u) { return (*contra_cache)[u]; };
+
+        // Pre-decode unique end-node RLE base strings once in parallel and use sorted 64-bit hash + exact string_view verification (0 unordered_set mallocs!).
+        std::vector<uint32_t> end_rids;
+        end_rids.reserve(2u * uid_of.size());
+        for (size_t p = 0; p < 2u * uid_of.size(); ++p) {
+            const int32_t nd = end_node(2 * uid_of[p >> 1] + (int32_t)(p & 1));
+            end_rids.push_back(local2global[(size_t)(nd >> 1)]);
+        }
+        std::sort(end_rids.begin(), end_rids.end());
+        end_rids.erase(std::unique(end_rids.begin(), end_rids.end()), end_rids.end());
+        auto end_seqs = std::make_shared<std::vector<std::string>>(end_rids.size());
+        auto end_rids_sp = std::make_shared<std::vector<uint32_t>>(std::move(end_rids));
+        #pragma omp parallel num_threads(pnt)
+        {
+            carina::RLESeq R;
+            #pragma omp for schedule(dynamic, 128)
+            for (size_t i = 0; i < end_rids_sp->size(); ++i) {
+                store.decode_rle((*end_rids_sp)[i], R);
+                (*end_seqs)[i] = std::move(R.bases);
+            }
+        }
+        in.same = [this, &uid_of, mean_len, end_rids_sp, end_seqs](size_t p, size_t q, double length) {
             const int64_t n = std::llround(length * mean_len), K = (int64_t)ovl.seed;
             if (n < K) return false;
-            carina::RLESeq A, B;
-            auto read = [&](int32_t node, carina::RLESeq& R) { const uint32_t r = local2global[(size_t)(node >> 1)]; if (node & 1) store.decode_rle_rc(r, R); else store.decode_rle(r, R); };
-            read(end_node(2 * uid_of[p >> 1] + (int32_t)(p & 1)), A);     // ends at the one exit
-            read(end_node(2 * uid_of[q >> 1] + (int32_t)(q & 1)) ^ 1, B); // begins at the other
-            const std::string_view a = std::string_view(A.bases).substr((size_t)std::max<int64_t>(0, (int64_t)A.bases.size() - n)), b = std::string_view(B.bases).substr(0, (size_t)n);
-            std::unordered_set<std::string_view> seeds;
-            for (int64_t i = 0; i + K <= (int64_t)a.size(); ++i) seeds.insert(a.substr((size_t)i, (size_t)K));
-            for (int64_t i = 0; i + K <= (int64_t)b.size(); ++i) if (seeds.count(b.substr((size_t)i, (size_t)K))) return true;
+            auto get_oriented = [&](int32_t node, std::string& rc_buf) -> std::string_view {
+                const uint32_t r = local2global[(size_t)(node >> 1)];
+                const size_t idx = (size_t)(std::lower_bound(end_rids_sp->begin(), end_rids_sp->end(), r) - end_rids_sp->begin());
+                const std::string& fwd = (*end_seqs)[idx];
+                if ((node & 1) == 0) return fwd;
+                rc_buf.resize(fwd.size());
+                for (size_t i = 0; i < fwd.size(); ++i) rc_buf[i] = carina::comp_base(fwd[fwd.size() - 1u - i]);
+                return rc_buf;
+            };
+            std::string rc_a, rc_b;
+            const std::string_view full_a = get_oriented(end_node(2 * uid_of[p >> 1] + (int32_t)(p & 1)), rc_a);
+            const std::string_view full_b = get_oriented(end_node(2 * uid_of[q >> 1] + (int32_t)(q & 1)) ^ 1, rc_b);
+            const std::string_view a = full_a.substr((size_t)std::max<int64_t>(0, (int64_t)full_a.size() - n));
+            const std::string_view b = full_b.substr(0, (size_t)std::min<int64_t>((int64_t)full_b.size(), n));
+            if ((int64_t)a.size() < K || (int64_t)b.size() < K) return false;
+            auto kmer_hash = [&](std::string_view sv) noexcept -> uint64_t {
+                uint64_t h = 14695981039346656037ULL;
+                for (char c : sv) { h ^= (uint64_t)(uint8_t)c; h *= 1099511628211ULL; }
+                return h;
+            };
+            const size_t na = a.size() - (size_t)K + 1u;
+            std::vector<std::pair<uint64_t, uint32_t>> h_a(na);
+            for (size_t i = 0; i < na; ++i) h_a[i] = {kmer_hash(a.substr(i, (size_t)K)), (uint32_t)i};
+            std::sort(h_a.begin(), h_a.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+            const size_t nb = b.size() - (size_t)K + 1u;
+            for (size_t j = 0; j < nb; ++j) {
+                const std::string_view kb = b.substr(j, (size_t)K);
+                const uint64_t hb = kmer_hash(kb);
+                for (auto it = std::lower_bound(h_a.begin(), h_a.end(), hb, [](const auto& x, uint64_t hv) { return x.first < hv; });
+                     it != h_a.end() && it->first == hb; ++it) {
+                    if (a.substr(it->second, (size_t)K) == kb) return true;
+                }
+            }
             return false;
         };
         return in;
@@ -1522,6 +1630,7 @@ struct StringGraphEngine {
             else if (overlap < shortest && p2.exit != q2.exit) c = std::min(c, model.join_cost(sol, (size_t)p2.exit, (size_t)q2.exit, overlap) + parent_conflict(uid_of[(size_t)(p2.exit >> 1)], uid_of[(size_t)(q2.exit >> 1)]));
             return c;
         };
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
         for (size_t k = 0; k < edges.size(); ++k) {
             const int32_t p = edges[k].a, q = edges[k].b ^ 1;
             if (sol.walks.flow[k] > 0 || sol.walks.copies[(size_t)(p >> 1)] == 0 || sol.walks.copies[(size_t)(q >> 1)] == 0) continue;
@@ -1849,8 +1958,13 @@ struct StringGraphEngine {
         // chimeras, nothing seen at the two exits is a join.
         std::vector<uint8_t> shut(2 * uid_of.size(), 0u);
         const std::vector<uint8_t> doubt = model.resting_on_chimeras(sol, join_bar);
+        std::vector<uint8_t> bad_flow_edge(keep.size(), 0u);
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 64)
         for (size_t k = 0; k < keep.size(); ++k) {
-            if (sol.walks.flow[k] == 0 || !(doubt[k] || model.joined_for_sure(sol, k) < join_bar)) continue;
+            if (sol.walks.flow[k] != 0 && (doubt[k] || model.joined_for_sure(sol, k) < join_bar)) bad_flow_edge[k] = 1u;
+        }
+        for (size_t k = 0; k < keep.size(); ++k) {
+            if (!bad_flow_edge[k]) continue;
             shut[(size_t)in.edges[k].a] = shut[(size_t)(in.edges[k].b ^ 1)] = 1u;
             ++n_unlisted_rivals;
         }
@@ -2488,12 +2602,12 @@ struct StringGraphEngine {
                         }
                     }
                 }
-                j.lcis = order(j, h_sig);
+                j.lcis = order(j, can_pair(j, 0) && can_pair(j, 1) ? h_sig : 0.0);
             }
             // The only admissible matching outranks a preferred one
             // that needs a missing arc. Never treat feasibility as
             // confidence: the unsupported alternative is still unknown.
-            if (!can_pair(j,j.lcis<0)) j.lcis = 0.;
+            if (std::abs(j.lcis) <= join_bar && !can_pair(j, j.lcis < 0)) j.lcis = 0.;
             if (std::abs(j.lcis) > join_bar) { sure.push_back(j); return; }
             if (in_ends || ex_ends) { j.lcis = HUGE_VAL; sure.push_back(j); return; } // both walks end in the hub
             if (const auto piece = keeps_one_piece(j)) {

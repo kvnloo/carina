@@ -981,12 +981,13 @@ public:
                                     thinned.push_back(v);
                                     __atomic_fetch_add(&raw_post_cnt[unpack_rid(v)], 1u, __ATOMIC_RELAXED);
                                 }
-                                const auto rest = thinned.begin() + (ptrdiff_t)keep_lim;
-                                std::nth_element(thinned.begin(), rest, thinned.end(), [&](uint64_t a, uint64_t c) {
+                                auto by_len_desc = [&](uint64_t a, uint64_t c) noexcept {
                                     const uint32_t la = store.meta[unpack_rid(a)].len, lc = store.meta[unpack_rid(c)].len;
                                     return la != lc ? la > lc : a < c;
-                                });
-                                std::sort(thinned.begin(), rest);
+                                };
+                                const auto rest = thinned.begin() + (ptrdiff_t)keep_lim;
+                                std::nth_element(thinned.begin(), rest, thinned.end(), by_len_desc);
+                                std::sort(thinned.begin(), rest, by_len_desc);
                                 std::sort(rest, thinned.end());
                                 for (size_t k = 0; k < thinned.size(); ++k) {
                                     postings.write_at(p_out++, thinned[k]);

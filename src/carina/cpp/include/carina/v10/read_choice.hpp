@@ -23,13 +23,30 @@ constexpr size_t word_length = 31;
 
 template<class Visit>
 inline void words(std::string_view s, Visit visit) {
+    static constexpr auto lut = [] {
+        std::array<uint8_t, 256> t{};
+        for (unsigned i = 0; i < 256; ++i) t[i] = 4u;
+        t['A'] = t['a'] = 0u;
+        t['C'] = t['c'] = 1u;
+        t['G'] = t['g'] = 2u;
+        t['T'] = t['t'] = 3u;
+        return t;
+    }();
+    constexpr uint64_t kmask = (uint64_t{1} << (2 * word_length)) - 1;
     uint64_t f = 0, r = 0;
     size_t run = 0;
     for (char ch : s) {
-        if (ch == 'N' || ch == 'n') { run = 0; continue; }
-        const uint64_t c = carina::base2code(ch);
-        f = ((f << 2) | c) & ((uint64_t{1} << (2 * word_length)) - 1);
-        r = (r >> 2) | ((3 - c) << (2 * (word_length - 1)));
+        const uint8_t c = lut[(uint8_t)ch];
+        if (c >= 4u) {
+            if (ch == 'N' || ch == 'n') { run = 0; continue; }
+            const uint64_t bc = carina::base2code(ch);
+            f = ((f << 2) | bc) & kmask;
+            r = (r >> 2) | ((3 - bc) << (2 * (word_length - 1)));
+            if (++run >= word_length) visit(detail::mix64_pol(std::min(f, r)));
+            continue;
+        }
+        f = ((f << 2) | (uint64_t)c) & kmask;
+        r = (r >> 2) | ((uint64_t)(3u - c) << (2 * (word_length - 1)));
         if (++run >= word_length) visit(detail::mix64_pol(std::min(f, r)));
     }
 }
@@ -155,9 +172,79 @@ struct Index {
         }
     };
     std::array<Bin, shards> bins;
+
+    // Branchless ACGT (`decode_seq` output: strictly 'A','C','G','T', zero Ns) + AVX2 4-lane SplitMix64 (`0` diff in carina_ext_store.hpp)!
+    void observe_acgt_avx2(std::string_view sv, uint64_t id) {
+        const uint32_t len = (uint32_t)sv.size();
+        const uint8_t* dna = (const uint8_t*)sv.data();
+        if (!dna || len < word_length) return;
+        std::array<uint64_t, 64> queue;
+        size_t used = 0;
+        auto flush = [&] {
+            for (size_t j = 0; j < used; ++j) {
+                const uint64_t h = queue[j];
+                bins[shard(h)].observe(h & shard_mask, id);
+            }
+            used = 0;
+        };
+        auto push_hash = [&](uint64_t h) {
+            const auto& v = bins[shard(h)];
+            if (v.groups.empty()) return;
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(&v.groups[(h & shard_mask) >> v.shift].present);
+#endif
+            queue[used++] = h;
+            if (used == queue.size()) flush();
+        };
+        constexpr uint64_t kmask = (uint64_t{1} << (2 * word_length)) - 1;
+        constexpr unsigned top = 2 * (word_length - 1);
+        uint64_t f = 0, r = 0;
+        uint32_t i = 0;
+        auto acgt2 = [](uint8_t b) noexcept -> uint64_t { return (uint64_t)(((b >> 1) ^ (b >> 2)) & 3u); };
+        for (; i < word_length - 1; ++i) {
+            const uint64_t c = acgt2(dna[i]);
+            f = ((f << 2) | c) & kmask;
+            r = (r >> 2) | ((3ULL - c) << top);
+        }
+#if defined(__AVX2__) && (defined(__GNUC__) || defined(__clang__))
+        using V4 = uint64_t __attribute__((vector_size(32)));
+        for (; i + 4u <= len; i += 4u) {
+            const uint64_t c0 = acgt2(dna[i]);
+            const uint64_t c1 = acgt2(dna[i + 1u]);
+            const uint64_t c2 = acgt2(dna[i + 2u]);
+            const uint64_t c3 = acgt2(dna[i + 3u]);
+            const uint64_t f0 = ((f << 2) | c0) & kmask;
+            const uint64_t r0 = (r >> 2) | ((3ULL - c0) << top);
+            const uint64_t f1 = ((f0 << 2) | c1) & kmask;
+            const uint64_t r1 = (r0 >> 2) | ((3ULL - c1) << top);
+            const uint64_t f2 = ((f1 << 2) | c2) & kmask;
+            const uint64_t r2 = (r1 >> 2) | ((3ULL - c2) << top);
+            const uint64_t f3 = ((f2 << 2) | c3) & kmask;
+            const uint64_t r3 = (r2 >> 2) | ((3ULL - c3) << top);
+            f = f3; r = r3;
+            V4 hv{f0 < r0 ? f0 : r0, f1 < r1 ? f1 : r1, f2 < r2 ? f2 : r2, f3 < r3 ? f3 : r3};
+            hv += UINT64_C(0x9E3779B97F4A7C15);
+            hv ^= hv >> 30;
+            hv *= UINT64_C(0xBF58476D1CE4E5B9);
+            hv ^= hv >> 27;
+            hv *= UINT64_C(0x94D049BB133111EB);
+            hv ^= hv >> 31;
+            push_hash(hv[0]);
+            push_hash(hv[1]);
+            push_hash(hv[2]);
+            push_hash(hv[3]);
+        }
+#endif
+        for (; i < len; ++i) {
+            const uint64_t c = acgt2(dna[i]);
+            f = ((f << 2) | c) & kmask;
+            r = (r >> 2) | ((3ULL - c) << top);
+            push_hash(detail::mix64_pol(f < r ? f : r));
+        }
+        flush();
+    }
+
     void observe(std::string_view s, uint64_t id) {
-        // Queue one line of keys per line of staging, exactly as in the
-        // packed word sweep. A partial block is flushed at each molecule.
         std::array<uint64_t, 64> queue;
         size_t used = 0;
         auto flush = [&] {
@@ -243,30 +330,32 @@ struct DeltaPage {
 // the consensus. Memory tiling partitions the queries only: every tile is
 // compared to the complete raw input, including unchanged reads.
 inline std::vector<int64_t> differences(const Store& raw, const Store& corrected, [[maybe_unused]] int threads,
-                                        size_t word_budget = 0) {
+                                        size_t word_budget = 0, const std::vector<uint32_t>* raw_ids = nullptr) {
     if (word_budget == 0) {
         uint64_t tot_bp = 0;
         for (const auto& rm : raw.meta) tot_bp += rm.len;
-        const size_t min_b = size_t{4} << 30;
-        const size_t max_b = size_t{12} << 30;
+        const size_t min_b = size_t{1} << 30;
+        const size_t max_b = size_t{2} << 30;
         const size_t target_b = (size_t)std::clamp<uint64_t>(tot_bp / 4ULL, (uint64_t)min_b, (uint64_t)max_b);
         word_budget = target_b / Index::bytes_per_entry;
     }
-    const carina_ext::ReadWindows pages(raw, 128);
-    std::vector<int64_t> loss(raw.size());
-    std::vector<DeltaPage> data(pages.size());
+    const carina_ext::ReadWindows corr_pages(corrected, 128);
+    const carina_ext::ReadWindows raw_pages(raw, 128);
+    std::vector<int64_t> loss(corrected.size(), 0);
+    std::vector<DeltaPage> data(corr_pages.size());
     #pragma omp parallel num_threads(threads)
     {
         std::string a, b;
         #pragma omp for schedule(dynamic)
-        for (size_t p = 0; p < pages.size(); ++p) {
+        for (size_t p = 0; p < corr_pages.size(); ++p) {
             auto& d = data[p];
-            for (uint32_t i : pages[p]) {
-                if (raw.same_seq_packed(i, corrected, i)) {
+            for (uint32_t i : corr_pages[p]) {
+                const uint32_t ri = raw_ids ? (*raw_ids)[i] : i;
+                if (raw.same_seq_packed(ri, corrected, i)) {
                     d.ends.push_back({i, d.packed.size()});
                     continue;
                 }
-                raw.decode_seq(i, a);
+                raw.decode_seq(ri, a);
                 corrected.decode_seq(i, b);
                 changes(a, b, [&](std::string_view seq, int sign) {
                     DeltaPage::split(seq, sign, [&](std::string_view s, size_t n, int dir) {
@@ -282,9 +371,8 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
             d.ends.shrink_to_fit();
         }
     }
-    raw.release_page_cache();
     corrected.release_page_cache();
-    for (size_t begin = 0, end = 0; begin < pages.size(); begin = end) {
+    for (size_t begin = 0, end = 0; begin < corr_pages.size(); begin = end) {
         size_t used = 0;
         std::array<size_t, Index::shards> needed{};
         do {
@@ -297,7 +385,7 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
                 needed[s] += d.first[s];
                 d.first[s] = start;
             }
-        } while (++end < pages.size());
+        } while (++end < corr_pages.size());
         if (!used) continue;
         Index index;
         for (size_t s = 0; s < Index::shards; ++s) index.bins[s].keys.resize(needed[s]);
@@ -310,21 +398,23 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
         for (size_t s = 0; s < Index::shards; ++s) index.bins[s].finish(raw.size());
         #pragma omp parallel num_threads(threads)
         {
-            std::string sequence;
+            std::string raw_s;
             #pragma omp for schedule(dynamic)
-            for (size_t p = 0; p < pages.size(); ++p) for (uint32_t i : pages[p]) {
-                raw.decode_seq(i, sequence);
-                index.observe(sequence, uint64_t(i) + 1);
+            for (size_t p = 0; p < raw_pages.size(); ++p) for (uint32_t r : raw_pages[p]) {
+                raw.decode_seq(r, raw_s);
+                index.observe_acgt_avx2(raw_s, uint64_t(r) + 1);
             }
         }
         #pragma omp parallel for num_threads(threads) schedule(dynamic)
         for (size_t p = begin; p < end; ++p) {
             data[p].replay([&](uint32_t i, uint64_t h, int sign) {
-                if (index.unsupported(h, uint64_t(i) + 1)) loss[i] += sign;
+                const uint32_t ri = raw_ids ? (*raw_ids)[i] : i;
+                if (index.unsupported(h, uint64_t(ri) + 1)) loss[i] += sign;
             });
             data[p] = {};
         }
     }
+    raw.release_page_cache();
     carina::trim_heap();
     return loss;
 }
@@ -332,10 +422,12 @@ inline std::vector<int64_t> differences(const Store& raw, const Store& corrected
 
 // `first`: what was read where the corrected reads have something else.
 inline bool select_reads(const carina_ext::PackedReadStore& raw, carina_ext::PackedReadStore& corrected,
-                         const std::string& path, int n_threads, FirstReading& first) {
-    const size_t n = raw.size();
-    if (corrected.size() != n) return false;
-    const auto loss = read_choice::differences(raw, corrected, n_threads);
+                         const std::string& path, int n_threads, FirstReading& first,
+                         const std::vector<uint32_t>* raw_ids = nullptr) {
+    const size_t n = corrected.size();
+    if (!raw_ids && raw.size() != n) return false;
+    if (raw_ids && raw_ids->size() != n) return false;
+    const auto loss = read_choice::differences(raw, corrected, n_threads, 0, raw_ids);
     const size_t kept = std::count_if(loss.begin(), loss.end(), [](int64_t x) { return x > 0; });
     std::cerr << "[CARINA-EXT] read comparison retained " << kept << " originals of " << n << "\n";
     if (!kept) return true;
@@ -344,7 +436,8 @@ inline bool select_reads(const carina_ext::PackedReadStore& raw, carina_ext::Pac
     std::vector<uint8_t> as_read(n, 0u);
     for (size_t i = 0; i < n; ++i) {
         as_read[i] = loss[i] > 0;
-        target.append_read(as_read[i] ? raw : corrected, (uint32_t)i);
+        const uint32_t ri = raw_ids ? (*raw_ids)[i] : (uint32_t)i;
+        target.append_read(as_read[i] ? raw : corrected, as_read[i] ? ri : (uint32_t)i);
     }
     first.forget(as_read);
     if (!target.finalize_and_mmap(false)) return false;

@@ -42,6 +42,12 @@ public:
             longer += o.longer;
             ended += o.ended;
         }
+        void add_scaled(const Counts& o, int64_t mult) {
+            for (size_t c = 0; c < kBases; ++c) { bases[c] += mult * o.bases[c]; for (size_t e = 0; e < 5; ++e) base[c][e] += mult * o.base[c][e]; }
+            for (size_t c = 0; c < kGaps; ++c) { gaps[c] += mult * o.gaps[c]; for (size_t e = 0; e < 5; ++e) gap[c][e] += mult * o.gap[c][e]; }
+            longer += mult * o.longer;
+            ended += mult * o.ended;
+        }
         // So many reads lie over a base and the gap behind it.
         void see(uint32_t around, double reads) { bases[around] += whole(reads); gaps[around & (kGaps - 1u)] += whole(reads); }
     };
@@ -59,10 +65,12 @@ public:
     // ln probability that a read shows `s` where the sequence is t[at, at + n), by errors, or because it is from elsewhere, for which
     // e^`stray` stands. kBeside more bases of t on either side, of which the read has those next to it. `counts`: the events expected in
     // `reads` such reads are added.
-    double show(std::string_view t, size_t at, size_t n, std::string_view s, Scratch& w, double stray = -HUGE_VAL, Counts* counts = nullptr, double reads = 1.0) const {
+    static void prepare_contexts(std::string_view t, size_t at, size_t n, Scratch& w) { contexts(t, at, n, w); }
+
+    double show(std::string_view t, size_t at, size_t n, std::string_view s, Scratch& w, double stray = -HUGE_VAL, Counts* counts = nullptr, double reads = 1.0, bool ctx_ready = false, int64_t mult = 1) const {
         const Band b(n, s.size());
         const double least = std::max(1e-290, std::exp(stray - 40.0)); // less than that adds nothing
-        contexts(t, at, n, w);
+        if (!ctx_ready) contexts(t, at, n, w);
         const size_t m = s.size();
         w.scode.resize(m);
         for (size_t j = 0; j < m; ++j) w.scode[j] = (uint8_t)code(s[j]);
@@ -130,9 +138,17 @@ public:
             return std::log(all) + std::log1p(odds);
         }
 
-        for (auto* v : {&w.before, &w.in_gap, &w.after_gap}) v->assign((n + 1) * b.width, 0.0);
-        // Row i: the first i bases are read, and j bases of the read. Before the gap behind them, in it, and after it.
-        w.before[b.row(0)] = 1.0;
+        const size_t tot_cells = (n + 1u) * b.width;
+        if (w.before.size() < tot_cells) {
+            w.before.resize(tot_cells); w.in_gap.resize(tot_cells); w.after_gap.resize(tot_cells);
+        }
+        // Row i: zero strictly the active band + 1 sentinel on either side (avoids O(n * width) full memset).
+        {
+            const size_t r0 = b.row(0), f0 = b.first(0), l0 = b.last(0);
+            if (f0 > 0) w.before[r0 + f0 - 1] = 0.0;
+            for (size_t j = f0; j <= l0 + 1; ++j) w.before[r0 + j] = 0.0;
+            w.before[r0] = 1.0;
+        }
         for (size_t i = 0; i <= n; ++i) {
             const uint32_t gctx = w.gap[i];
             const Events& a = gap_[gctx];
@@ -140,10 +156,21 @@ public:
             const double next = next_gap_[gctx];
             const double stay = stay_gap_[gctx];
             const size_t row = b.row(i), below = b.row(i + 1);
+            const size_t fi = b.first(i), li = b.last(i);
+            if (fi > 0) { w.before[row + fi - 1] = 0.0; w.in_gap[row + fi - 1] = 0.0; w.after_gap[row + fi - 1] = 0.0; }
+            w.after_gap[row + li + 1] = 0.0;
             double row_sum = 0.0;
-            for (size_t j = b.first(i); j <= b.last(i); ++j) {
-                if (open && j > 0) w.in_gap[row + j] = (w.before[row + j - 1] + w.in_gap[row + j - 1] * next) * a[sc[j - 1]];
-                row_sum += w.after_gap[row + j] = open ? w.before[row + j] * stay + w.in_gap[row + j] * one_minus_longer : w.before[row + j];
+            if (open) {
+                for (size_t j = fi; j <= li; ++j) {
+                    const double ig_j = (j > 0) ? (w.before[row + j - 1] + w.in_gap[row + j - 1] * next) * a[sc[j - 1]] : 0.0;
+                    w.in_gap[row + j] = ig_j;
+                    row_sum += w.after_gap[row + j] = w.before[row + j] * stay + ig_j * one_minus_longer;
+                }
+            } else {
+                for (size_t j = fi; j <= li; ++j) {
+                    w.in_gap[row + j] = 0.0;
+                    row_sum += w.after_gap[row + j] = w.before[row + j];
+                }
             }
             if (!(row_sum > least)) return stray;
             if (i == n) break;
@@ -151,12 +178,15 @@ public:
             const Events& e = base_[bctx];
             const uint8_t own = (uint8_t)code(t[at + i]);
             const double right = none_base_[bctx];
-            for (size_t j = b.first(i + 1); j <= b.last(i + 1); ++j) w.before[below + j] = w.after_gap[row + j] * e[kLost] + (j > 0 ? w.after_gap[row + j - 1] * (sc[j - 1] == own ? right : e[sc[j - 1]]) : 0.0);
+            const size_t fn = b.first(i + 1), ln = b.last(i + 1);
+            if (fn > 0) w.before[below + fn - 1] = 0.0;
+            w.before[below + ln + 1] = 0.0;
+            for (size_t j = fn; j <= ln; ++j) w.before[below + j] = w.after_gap[row + j] * e[kLost] + (j > 0 ? w.after_gap[row + j - 1] * (sc[j - 1] == own ? right : e[sc[j - 1]]) : 0.0);
         }
         const double all = w.after_gap[b.row(n) + m];
         if (!(all > least)) return stray;
         const double odds = std::exp(stray - std::log(all)); // that it is from elsewhere
-        expect(t, at, n, s, b, w, all, *counts, reads / (1.0 + odds));
+        expect(t, at, n, s, b, w, all, *counts, reads / (1.0 + odds), mult);
         return std::log(all) + std::log1p(odds);
     }
 
@@ -233,42 +263,57 @@ private:
     };
 
     // Adds what is expected to have happened, given the read: forward and backward sums over all ways.
-    void expect(std::string_view t, size_t at, size_t n, std::string_view s, const Band& b, Scratch& w, double all, Counts& counts, double reads) const {
+    void expect(std::string_view t, size_t at, size_t n, std::string_view s, const Band& b, Scratch& w, double all, Counts& counts, double reads, int64_t mult = 1) const {
         const size_t m = s.size();
-        for (auto* v : {&w.rest_before, &w.rest_in_gap, &w.rest_after}) v->assign((n + 1) * b.width, 0.0);
+        const size_t tot_cells = (n + 1u) * b.width;
+        if (w.rest_before.size() < tot_cells) {
+            w.rest_before.resize(tot_cells); w.rest_in_gap.resize(tot_cells); w.rest_after.resize(tot_cells);
+        }
+        const uint8_t* __restrict sc = w.scode.data();
         const double each = reads / all;
+        const double one_minus_longer = 1.0 - longer_;
         for (size_t i = n + 1; i-- > 0; ) {
-            const Events& a = gap_[w.gap[i]];
+            const uint32_t gctx = w.gap[i];
+            const Events& a = gap_[gctx];
+            const double stay_g = stay_gap_[gctx], next_g = next_gap_[gctx];
             const bool open = i > 0 && i < n;
             const size_t row = b.row(i), below = b.row(i + 1);
+            const size_t fi = b.first(i), li = b.last(i);
+            if (fi > 0) w.rest_before[row + fi - 1] = 0.0;
+            w.rest_before[row + li + 1] = 0.0;
+            w.rest_in_gap[row + li + 1] = 0.0;
             std::array<double, 5> base{}, gap{};
             double longer = 0.0, ended = 0.0;
-            for (size_t j = b.last(i) + 1; j-- > b.first(i); ) {
-                const size_t x = j < m ? code(s[j]) : 0, cell = row + j;
-                double& rest = w.rest_after[cell];
-                if (i == n) rest = j == m ? 1.0 : 0.0;
-                else {
-                    const Events& e = base_[w.base[i]];
-                    const bool is_right = j < m && x == code(t[at + i]);
-                    const double lost = e[kLost] * w.rest_before[below + j], read = j < m ? (is_right ? none(e) : e[x]) * w.rest_before[below + j + 1] : 0.0;
+            const uint32_t bctx = i < n ? w.base[i] : 0u;
+            const Events& e = base_[bctx];
+            const uint8_t own = i < n ? (uint8_t)code(t[at + i]) : 0u;
+            const double right_b = none_base_[bctx];
+            for (size_t j = li + 1; j-- > fi; ) {
+                const size_t x = j < m ? (size_t)sc[j] : 0u, cell = row + j;
+                double rest;
+                if (i == n) {
+                    rest = j == m ? 1.0 : 0.0;
+                } else {
+                    const bool is_right = j < m && x == own;
+                    const double lost = e[kLost] * w.rest_before[below + j], read = j < m ? (is_right ? right_b : e[x]) * w.rest_before[below + j + 1] : 0.0;
                     rest = lost + read;
                     base[kLost] += w.after_gap[cell] * lost;
                     if (j < m && !is_right) base[x] += w.after_gap[cell] * read;
                 }
-                if (!open) { w.rest_before[cell] = rest; continue; }
-                const double add_a = added(a);
-                const double more = j < m ? a[x] * w.rest_in_gap[cell + 1] : 0.0, goes_on = add_a > 0.0 ? more * longer_ / add_a : 0.0;
-                w.rest_in_gap[cell] = (1.0 - longer_) * rest + goes_on;
-                w.rest_before[cell] = (1.0 - added(a)) * rest + more;
+                w.rest_after[cell] = rest;
+                if (!open) { w.rest_before[cell] = rest; w.rest_in_gap[cell] = 0.0; continue; }
+                const double more = j < m ? a[x] * w.rest_in_gap[cell + 1] : 0.0, goes_on = more * next_g;
+                w.rest_in_gap[cell] = one_minus_longer * rest + goes_on;
+                w.rest_before[cell] = stay_g * rest + more;
                 if (j < m) gap[x] += w.before[cell] * more + w.in_gap[cell] * goes_on;
                 longer += w.in_gap[cell] * goes_on;
-                ended += w.in_gap[cell] * (1.0 - longer_) * rest;
+                ended += w.in_gap[cell] * one_minus_longer * rest;
             }
-            if (i < n) for (size_t e = 0; e < 5; ++e) if (base[e] > 0.0) counts.base[w.base[i]][e] += Counts::whole(base[e] * each);
+            if (i < n) for (size_t ev = 0; ev < 5; ++ev) if (base[ev] > 0.0) counts.base[bctx][ev] += mult * Counts::whole(base[ev] * each);
             if (!open) continue;
-            for (size_t e = 0; e < 4; ++e) if (gap[e] > 0.0) counts.gap[w.gap[i]][e] += Counts::whole(gap[e] * each);
-            counts.longer += Counts::whole(longer * each);
-            counts.ended += Counts::whole(ended * each);
+            for (size_t ev = 0; ev < 4; ++ev) if (gap[ev] > 0.0) counts.gap[gctx][ev] += mult * Counts::whole(gap[ev] * each);
+            counts.longer += mult * Counts::whole(longer * each);
+            counts.ended += mult * Counts::whole(ended * each);
         }
     }
 

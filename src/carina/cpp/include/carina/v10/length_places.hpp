@@ -81,9 +81,17 @@ public:
                 if (gaps_.back().from < first || gaps_.back().to > last) gaps_.pop_back();
             }
         }
+        if (gaps_.empty() && least >= 2u) {
+            places.clear();
+            differ.clear();
+            return;
+        }
         for (int t = 0; t < Lu; ++t) begun_[(size_t)t + 1] += begun_[(size_t)t]; // reads that begin there or before
         for (int t = Lu; t > 0; --t) ended_[(size_t)t - 1] += ended_[(size_t)t]; // and that end there or after
-        find_repeats(u.bases);
+        if (last_bases_ != u.bases) {
+            find_repeats(u.bases);
+            last_bases_ = u.bases;
+        }
         put_together(Lu, n, least);
     }
 
@@ -133,6 +141,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> over_; // the runs that every read lies over, but for the margin
     std::vector<int32_t> begun_, ended_;            // up to every run, and from it on
     int32_t shortest_ = 0;
+    std::string last_bases_;
     std::vector<int32_t> repeat_;                   // of every run: how long the tandem repeat is in which it lies, 0: in none
     std::vector<int32_t> first_, reach_, lengths_;
     std::vector<std::pair<int32_t, int32_t>> alike_; // gaps at the same runs: the first, and how many

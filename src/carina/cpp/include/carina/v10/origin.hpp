@@ -196,7 +196,8 @@ inline Shares allelic_shares(const std::vector<int64_t>& length, const StrandCou
         const auto on_v = [&, v = v](int64_t at) { return g.opposite ? length[v] - word - at : at; };
         std::vector<const SharedWord*> free;
         for (size_t i = g.beg; i < g.end; ++i) if (!is_taken(u, words[i].u_at) && !is_taken(v, on_v(words[i].v_at))) free.push_back(&words[i]);
-        double& share = shares[g.pair][g.opposite];
+        double& share = shares.emplace(g.pair, std::array<double, 2>{-1.0, -1.0}).first->second[g.opposite];
+        share = 0.0;
         if (free.empty()) continue;
         // The best series that ends at each word. Its last step is from a word at a shift of the two contigs that is no greater, or no less:
         // the best of either are kept by shift (Fenwick trees).
@@ -235,6 +236,15 @@ inline Shares allelic_shares(const std::vector<int64_t>& length, const StrandCou
         take(u, x->u_at, y->u_at + word);
         if (g.opposite) take(v, length[v] - v_end, length[v] - v_beg);
         else take(v, v_beg, v_end);
+    }
+    for (auto& [pair, sh] : shares) {
+        const auto it = counts.find(pair);
+        for (size_t d = 0; d != 2; ++d) {
+            if (sh[d] < 0.0) {
+                const int64_t cnt = (it == counts.end()) ? 0 : it->second[d];
+                sh[d] = (stride > 1 && cnt > 0 && cnt < stride) ? 1.0 : 0.0;
+            }
+        }
     }
     return shares;
 }

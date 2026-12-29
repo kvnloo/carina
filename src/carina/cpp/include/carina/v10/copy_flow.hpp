@@ -134,7 +134,8 @@ public:
     // takes longer than solve() did, and is given up.
     bool settle() {
         work_ = 0;
-        std::vector<int64_t> paying;
+        paying_.clear();
+        auto& paying = paying_;
         for (int32_t v = 0; v < n_; ++v) for (int64_t a = off_[(size_t)v]; a < off_[(size_t)v + 1]; ++a) if (res_[(size_t)a] > 0 && reduced(a) < -1) paying.push_back(a);
         for (const int64_t a : paying) closed_[(size_t)a] = 1u;
         for (size_t i = 0; i < paying.size(); ++i) {
@@ -248,10 +249,19 @@ private:
         move(a, 1);
     }
 
+    static double log_step(int32_t j) noexcept {
+        static const auto tbl = [] {
+            std::array<double, 4097> a{};
+            for (int32_t k = 2; k <= 4096; ++k) a[(size_t)k] = std::log((double)k / (double)(k - 1));
+            return a;
+        }();
+        return j <= 4096 ? tbl[(size_t)j] : std::log((double)j / (double)(j - 1));
+    }
+
     Wide marginal(const Convex& c, int32_t j) const {
         const int64_t kink = j > c.at ? c.more : -c.less;
         if (j <= 1) return (Wide)(c.first + kink) * scale_;
-        return (Wide)(std::max(c.first, fixed(c.linear - c.gain * std::log((double)j / (double)(j - 1)), c.cap)) + kink) * scale_;
+        return (Wide)(std::max(c.first, fixed(c.linear - c.gain * log_step(j), c.cap)) + kink) * scale_;
     }
     // Units of a convex arc that cost less than `limit` each.
     int32_t below(int32_t arc_law, int32_t most, Wide limit) const {
@@ -321,7 +331,10 @@ private:
     };
     std::array<Reach, 2> reach_;
     std::vector<uint32_t> on_way_;
-    std::vector<int64_t> way_;
+    std::vector<int64_t> way_, paying_;
+    std::vector<int32_t> refine_queue_;
+    std::vector<Wide> lp_dist_;
+    std::vector<std::pair<Wide, int32_t>> lp_heap_;
     uint32_t n_searches_ = 0;
     bool search(int32_t source, int32_t sink, Wide limit) {
         const uint32_t now = ++n_searches_;
@@ -401,17 +414,20 @@ private:
     // (runtime only): searches backwards from those, where an arc of reduced cost c is floor(c / eps) + 1 >= 0 long. Nodes
     // beyond the last one with excess move together with it.
     void lower_prices(Wide eps) {
-        std::vector<Wide> dist((size_t)n_, kFar);
-        std::priority_queue<std::pair<Wide, int32_t>, std::vector<std::pair<Wide, int32_t>>, std::greater<>> queue;
+        lp_dist_.assign((size_t)n_, kFar);
+        lp_heap_.clear();
+        auto& dist = lp_dist_;
         size_t waiting = 0;
         for (int32_t v = 0; v < n_; ++v) {
-            if (excess_[(size_t)v] < 0) { dist[(size_t)v] = 0; queue.push({0, v}); }
+            if (excess_[(size_t)v] < 0) { dist[(size_t)v] = 0; lp_heap_.push_back({0, v}); }
             waiting += excess_[(size_t)v] > 0;
         }
+        std::make_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
         Wide last = 0;
-        while (waiting > 0 && !queue.empty()) {
-            const auto [d, w] = queue.top();
-            queue.pop();
+        while (waiting > 0 && !lp_heap_.empty()) {
+            const auto [d, w] = lp_heap_.front();
+            std::pop_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+            lp_heap_.pop_back();
             if (d > dist[(size_t)w]) continue;
             last = d;
             waiting -= excess_[(size_t)w] > 0;
@@ -420,14 +436,19 @@ private:
                 if (res_[(size_t)a] <= 0) continue;
                 const int32_t v = to_[(size_t)b];
                 const Wide c = cost_[(size_t)a] + price_[(size_t)v] - price_[(size_t)w], dv = d + (c < 0 ? Wide(0) : c / eps + 1);
-                if (dv < dist[(size_t)v]) { dist[(size_t)v] = dv; queue.push({dv, v}); }
+                if (dv < dist[(size_t)v]) {
+                    dist[(size_t)v] = dv;
+                    lp_heap_.push_back({dv, v});
+                    std::push_heap(lp_heap_.begin(), lp_heap_.end(), std::greater<>());
+                }
             }
         }
         for (int32_t v = 0; v < n_; ++v) price_[(size_t)v] -= eps * std::min(dist[(size_t)v], last);
     }
 
     void refine(Wide eps) {
-        std::vector<int32_t> queue;
+        refine_queue_.clear();
+        auto& queue = refine_queue_;
         size_t head = 0;
         auto push = [&](int32_t v, int64_t a, int64_t amount) {
             const int32_t w = to_[(size_t)a];
@@ -534,12 +555,16 @@ struct WalkCosts {              // in nats
     struct Beyond { double more = 0.0, less = 0.0; };
     std::vector<Beyond> units, edges;
     const struct WalkSolution* now = nullptr;
+    std::vector<uint8_t> dirty_comp;
+    const struct WalkSolution* prev_sol = nullptr;
 };
 struct WalkSolution {
     std::vector<int32_t> copies; // per unitig
     std::vector<int32_t> flow;   // per edge
     int64_t n_ends = 0;
     int32_t n_unbalanced = 0;    // overlaps whose number of uses had to be rounded
+    std::vector<int64_t> span_ends;
+    std::vector<int32_t> span_unbalanced;
 };
 struct CopyFlowSolution {
     WalkSolution walks;
@@ -609,24 +634,53 @@ public:
             spans_.push_back(s);
             u = s.u1; e = s.e1;
         }
+        span_sched_.resize(spans_.size());
+        for (size_t si = 0; si < spans_.size(); ++si) span_sched_[si] = si;
+        std::stable_sort(span_sched_.begin(), span_sched_.end(), [&](size_t a, size_t b) {
+            const size_t wa = 2 * (spans_[a].e1 - spans_[a].e0) + (spans_[a].u1 - spans_[a].u0);
+            const size_t wb = 2 * (spans_[b].e1 - spans_[b].e0) + (spans_[b].u1 - spans_[b].u0);
+            return wa > wb;
+        });
     }
     WalkSolver(int32_t, std::vector<CopyFlowEdge>&&) = delete; // the edges are kept by reference
+
+    size_t num_spans() const noexcept { return spans_.size(); }
+    int32_t span_of(int32_t u) const noexcept { return span_of_[(size_t)u]; }
 
     WalkSolution solve(const WalkCosts& cost, [[maybe_unused]] int n_threads, Memory* memory = nullptr) const {
         WalkSolution sol;
         sol.copies.assign((size_t)U_, 0);
         sol.flow.assign(edges_.size(), 0);
+        sol.span_ends.assign(spans_.size(), 0);
+        sol.span_unbalanced.assign(spans_.size(), 0);
         if (memory) memory->resize(spans_.size());
         int64_t ends = 0;
         int32_t unbalanced = 0;
-        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16) reduction(+:ends, unbalanced)
-        for (size_t si = 0; si < spans_.size(); ++si) {
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) reduction(+:ends, unbalanced)
+        for (size_t qi = 0; qi < span_sched_.size(); ++qi) {
+            const size_t si = span_sched_[qi];
             const Span& s = spans_[si];
+            if (cost.prev_sol && si < cost.dirty_comp.size() && !cost.dirty_comp[si] &&
+                cost.prev_sol->span_ends.size() == spans_.size()) {
+                for (size_t u = s.u0; u < s.u1; ++u) {
+                    const size_t gu = (size_t)uorder_[u];
+                    sol.copies[gu] = cost.prev_sol->copies[gu];
+                }
+                for (size_t e = s.e0; e < s.e1; ++e) {
+                    const size_t ge = (size_t)eorder_[e];
+                    sol.flow[ge] = cost.prev_sol->flow[ge];
+                }
+                sol.span_ends[si] = cost.prev_sol->span_ends[si];
+                sol.span_unbalanced[si] = cost.prev_sol->span_unbalanced[si];
+                ends += sol.span_ends[si];
+                unbalanced += sol.span_unbalanced[si];
+                continue;
+            }
             Network own, &k = memory ? (*memory)[si] : own;
             settle(s, cost, k);
             MinCostCirculation& net = *k.net;
             net.keep();
-            unbalanced += round(s, k);
+            const int32_t sp_unb = round(s, k);
             k.rounded.clear();
             net.each_changed([&](int32_t arc) { k.rounded.push_back(arc); });
             const auto nu = (int32_t)(s.u1 - s.u0);
@@ -637,11 +691,16 @@ public:
                 open[(size_t)node(o.a)] -= f;
                 open[(size_t)node(o.b ^ 1)] -= f;
             }
+            int64_t sp_ends = 0;
             for (int32_t i = 0; i < nu; ++i) {
                 const int32_t x = std::max({(net.flow(2 * i) + net.flow(2 * i + 1)) / 2, -open[2 * (size_t)i], -open[2 * (size_t)i + 1]});
                 sol.copies[(size_t)uorder_[s.u0 + (size_t)i]] = x;
-                ends += 2 * (int64_t)x + open[2 * (size_t)i] + open[2 * (size_t)i + 1];
+                sp_ends += 2 * (int64_t)x + open[2 * (size_t)i] + open[2 * (size_t)i + 1];
             }
+            sol.span_ends[si] = sp_ends;
+            sol.span_unbalanced[si] = sp_unb;
+            ends += sp_ends;
+            unbalanced += sp_unb;
             net.forget();
         }
         sol.n_ends = ends;
@@ -705,6 +764,7 @@ private:
     const std::vector<CopyFlowEdge>& edges_;
     std::vector<int32_t> uorder_, eorder_, local_, span_of_;
     std::vector<Span> spans_;
+    std::vector<size_t> span_sched_;
 
     int32_t node(int32_t ou) const { return 2 * local_[(size_t)(ou >> 1)] + (ou & 1); }
     static int32_t uses(const Span& s, const MinCostCirculation& net, size_t k) { // of an overlap on both strands
@@ -889,13 +949,21 @@ public:
         struct Start { double depth, least; const Reads* guess; };
         auto search = [&](const std::vector<Start>& starts, bool upwards, const auto& goes_on) {
             std::vector<std::vector<std::pair<double, CopyFlowSolution>>> found(starts.size()); // from where, and what
+            const int ns = (int)starts.size();
+            const int outer_nt = (n_threads_ > 1 && ns > 1) ? std::min(n_threads_, ns) : 1;
+            const int inner_nt = std::max(1, n_threads_ / std::max(1, outer_nt));
+            #pragma omp parallel for if(outer_nt > 1) num_threads(outer_nt) schedule(dynamic, 1)
             for (size_t i = 0; i < starts.size(); ++i) {
                 double depth = starts[i].depth;
-                CopyFlowSolution s = descend(depth, *starts[i].guess, starts[i].least, !upwards); // chimeras can be told only once the scale is known
-                for (bool go_on = true; go_on && at_full_share(s); go_on = upwards) {
+                CopyFlowSolution s = descend(depth, *starts[i].guess, starts[i].least, !upwards, inner_nt); // chimeras can be told only once the scale is known
+                for (bool go_on = true; go_on && at_full_share(s); ) {
                     found[i].push_back({depth, s});
-                    depth = 2.0 * s.depth;
-                    if (upwards) s = coarser(std::move(s));
+                    if (!upwards) break;
+                    const double now = s.depth;
+                    depth = 2.0 * now;
+                    s = coarser(std::move(s), inner_nt);
+                    go_on = !(s.depth > 0.0 && one_scale(s.depth, now));
+                    if (!go_on && at_full_share(s)) found[i].push_back({depth, std::move(s)});
                 }
             }
             bool better = false;
@@ -1156,7 +1224,9 @@ private:
     // the one to the other over the same distance, give or take a read length, and on a walk that leaves these two beside
     // them fewer reads contradict them than show them. (Those of the other haplotypes say nothing: they contradict every
     // read of this one.) False if there is no new one.
-    bool find_chimeras(const Reads& s, CopyFlowSolution& sol) const {
+    bool find_chimeras(const Reads& s, CopyFlowSolution& sol, int nt_use = -1) const {
+        const int eff_nt = nt_use > 0 ? nt_use : n_threads_;
+        (void)eff_nt;
         const size_t U = in_.units.size();
         const auto& x = sol.walks.copies;
         struct Next { size_t exit, edge; double overlap; bool used; };
@@ -1173,7 +1243,7 @@ private:
         std::vector<uint8_t> found(U, 0u);
         using Stop = std::pair<double, size_t>; // an exit met, and how far its unitig begins behind the start
         struct Side { std::vector<Stop> met, in_use; std::vector<uint32_t> seen; size_t done = 0; };
-        #pragma omp parallel num_threads(n_threads_)
+        #pragma omp parallel num_threads(eff_nt)
         {
         std::array<Side, 2> sides;
         for (auto& side : sides) side.seen.assign(2 * U, 0u);
@@ -1485,14 +1555,21 @@ private:
         // priced at is put on all that it changes, evenly, so that the next best comes up. No string comes up twice, since what its changes cost
         // only ever grows. False if none was expected to be better.
         bool correct(const WalkSolution& walks, WalkCosts& cost) {
+            cost.dirty_comp.assign(m_.solver_.num_spans(), 0u);
             bool expected = false;
             for (const Change& c : m_.difference(sol_.walks, walks).strings) {
                 const double priced = at_prices(c, cost);
                 if (!(priced < -1e-6) || !std::isfinite(priced)) continue;
                 expected = true;
                 const double each = (with(c, cost_) - cost_ - priced) / (double)(c.units.size() + c.edges.size());
-                for (const auto& [u, d] : c.units) (d > 0 ? cost.units[(size_t)u].more : cost.units[(size_t)u].less) += each;
-                for (const auto& [e, d] : c.edges) (d > 0 ? cost.edges[(size_t)e].more : cost.edges[(size_t)e].less) += each;
+                for (const auto& [u, d] : c.units) {
+                    (d > 0 ? cost.units[(size_t)u].more : cost.units[(size_t)u].less) += each;
+                    cost.dirty_comp[(size_t)m_.solver_.span_of(u)] = 1u;
+                }
+                for (const auto& [e, d] : c.edges) {
+                    (d > 0 ? cost.edges[(size_t)e].more : cost.edges[(size_t)e].less) += each;
+                    cost.dirty_comp[(size_t)m_.solver_.span_of(m_.in_.edges[(size_t)e].a >> 1)] = 1u;
+                }
             }
             return expected;
         }
@@ -1662,7 +1739,8 @@ private:
     }
 
     // Every unitig is priced as if all others stayed as they are. Changes that turn out not to be worth it make way for the next best.
-    bool improve(CopyFlowSolution& best, WalkSolver::Memory& memory, bool less_not_due = false) const {
+    bool improve(CopyFlowSolution& best, WalkSolver::Memory& memory, bool less_not_due = false, int nt_use = -1) const {
+        const int eff_nt = nt_use > 0 ? nt_use : n_threads_;
         CopyFlowSolution at = best; // the shares found with the prices are not those of the walks
         const Reads reads = share_reads(best.walks.copies);
         WalkCosts cost = prices(at, reads);
@@ -1671,16 +1749,19 @@ private:
         cost.edges.resize(in_.edges.size());
         cost.now = &best.walks;
         Ledger ledger(*this, best);
+        WalkSolution prev_walks;
         while (true) {
-            const WalkSolution walks = solver_.solve(cost, n_threads_, &memory);
+            WalkSolution walks = solver_.solve(cost, eff_nt, &memory);
             if (ledger.take(walks)) return take(ledger, best);
             if (!ledger.correct(walks, cost)) return false;
+            prev_walks = std::move(walks);
+            cost.prev_sol = &prev_walks;
         }
     }
     // Where the walks stand still: what was left out may be more than versions of places.
-    bool look_for_chimeras(CopyFlowSolution& best) const {
+    bool look_for_chimeras(CopyFlowSolution& best, int nt_use = -1) const {
         const Reads s = share_reads(best.walks.copies);
-        if (!find_chimeras(s, best)) return false;
+        if (!find_chimeras(s, best, nt_use)) return false;
         fit(s, best, kAllButDepth);
         return true;
     }
@@ -1819,10 +1900,9 @@ private:
             if (n_parts == 0) continue;
             std::vector<Part> parts = take_out(sol, piece, part_of, n_parts);
             std::vector<uint8_t> own(n_parts, 0u);
-            #pragma omp parallel for num_threads(n_threads_) schedule(dynamic, 1)
-            for (size_t k = 0; k < parts.size(); ++k) {
+            auto solve_one = [&](size_t k, int part_nt) {
                 Part& p = parts[k];
-                const CopyFlowModel model(p.in, 1);
+                const CopyFlowModel model(p.in, part_nt);
                 if (by_locus) p.found = model.at_one_depth(model.nothing_walked());
                 else {
                     CopyFlowSolution known = walks_in(p, model, sol);
@@ -1830,6 +1910,16 @@ private:
                     p.found = model.at_one_depth(std::move(known));
                 }
                 own[k] = model.shows_haplotypes(p.found) && unlike(p.found.depth, sol.depth, p.found.length, sol.stop);
+            };
+            std::vector<size_t> big_parts, small_parts;
+            for (size_t k = 0; k < parts.size(); ++k) {
+                if (n_threads_ > 1 && (parts.size() == 1u || parts[k].units.size() >= 1024u)) big_parts.push_back(k);
+                else small_parts.push_back(k);
+            }
+            for (const size_t k : big_parts) solve_one(k, n_threads_);
+            if (!small_parts.empty()) {
+                #pragma omp parallel for num_threads(n_threads_) schedule(dynamic, 1)
+                for (size_t si = 0; si < small_parts.size(); ++si) solve_one(small_parts[si], 1);
             }
             for (size_t k = 0; k < parts.size(); ++k) {
                 const Part& p = parts[k];
@@ -1845,6 +1935,7 @@ private:
         if (any) {
             sol.apart = std::move(apart);
             settle_rest(sol);
+
         }
         fit(share_reads(x), sol, kKept);
     }
@@ -1874,7 +1965,8 @@ private:
     // The likeliest walks from a depth and a first guess of the reads of every unitig. The depth is found anew only where the walks
     // stand still at the one before: as long as many of them are not real it would come out too low, and the lower it is the less
     // do such walks cost. Nothing if the depth falls to `least`.
-    CopyFlowSolution descend(double depth, const Reads& guess, double least = 0.0, bool tell_chimeras = false) const {
+    CopyFlowSolution descend(double depth, const Reads& guess, double least = 0.0, bool tell_chimeras = false, int nt_use = -1) const {
+        const int eff_nt = nt_use > 0 ? nt_use : n_threads_;
         CopyFlowSolution best = nothing_walked();
         if (!(depth > 0.0)) return best;
         best.depth = depth;
@@ -1884,30 +1976,38 @@ private:
         best.locus = std::max(depth, typical_total(best, guess));
         best.alike = 1.0 / best.locus; // one more, as likely as not
         WalkSolver::Memory memory;
-        best.walks = solver_.solve(prices(best, guess), n_threads_, &memory);
+        best.walks = solver_.solve(prices(best, guess), eff_nt, &memory);
         fit(share_reads(best.walks.copies), best, kAllButDepth);
-        return stand_still(std::move(best), memory, least, tell_chimeras);
+        return stand_still(std::move(best), memory, least, tell_chimeras, eff_nt);
     }
     // From walks that stand still to those at twice the depth, with all that is known by then: how reads are shared, and the rates. Nothing if
     // the depth falls back to where it was.
-    CopyFlowSolution coarser(CopyFlowSolution s) const {
+    CopyFlowSolution coarser(CopyFlowSolution s, int nt_use = -1) const {
         const double least = s.depth;
         s.depth *= 2.0;
         fit(share_reads(s.walks.copies), s, kKept);
         WalkSolver::Memory memory;
-        return stand_still(std::move(s), memory, least, false);
+        return stand_still(std::move(s), memory, least, false, nt_use);
     }
     // Chimeras can be told only once the depth is right.
-    CopyFlowSolution stand_still(CopyFlowSolution best, WalkSolver::Memory& memory, double least, bool tell_chimeras) const {
+    CopyFlowSolution stand_still(CopyFlowSolution best, WalkSolver::Memory& memory, double least, bool tell_chimeras, int nt_use = -1) const {
+        const int eff_nt = nt_use > 0 ? nt_use : n_threads_;
+        double reached = HUGE_VAL;
+        CopyFlowSolution before = best;
         for (bool found = false; best.depth > 0.0; ) {
             ++best.n_rounds;
-            if (improve(best, memory)) found = false;
+            if (improve(best, memory, false, eff_nt)) found = false;
             else if (!found) {
                 fit(share_reads(best.walks.copies), best);
                 if (!(best.depth > least)) return nothing_walked();
+                if (!(best.cost < reached - 1e-6)) return before;
+                reached = best.cost;
+                before = best;
                 found = true;
-            } else if (tell_chimeras && look_for_chimeras(best)) found = false;
-            else return best;
+            } else if (tell_chimeras && look_for_chimeras(best, eff_nt)) {
+                found = false;
+                reached = HUGE_VAL;
+            } else return best;
         }
         return best;
     }
@@ -1915,12 +2015,18 @@ private:
     // be is not known while the walks are looked for. So they are tried as well with all of it taken off the prices.
     CopyFlowSolution refine(CopyFlowSolution best) const {
         WalkSolver::Memory memory;
+        double reached = HUGE_VAL;
+        CopyFlowSolution before = best;
         for (bool found = false; best.depth > 0.0; ) {
             bool better = improve(best, memory, true);
             better |= improve(best, memory);
-            if (better || look_for_chimeras(best)) { found = false; continue; }
+            if (better) { found = false; continue; }
+            if (look_for_chimeras(best)) { found = false; reached = HUGE_VAL; continue; }
             if (found) break;
             fit(share_reads(best.walks.copies), best);
+            if (!(best.cost < reached - 1e-6)) return before;
+            reached = best.cost;
+            before = best;
             found = true;
         }
         return best;

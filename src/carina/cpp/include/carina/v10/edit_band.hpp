@@ -243,4 +243,60 @@ inline Endpoint fill(const char* a, int m, const char* b, int n, int half,
     if constexpr (!Extend) { result.i = m; result.j = n; result.rows = m; }
     return result;
 }
+
+inline unsigned dna_slot(char c) noexcept {
+    switch (c) {
+        case 'A': case 'a': return 0u;
+        case 'C': case 'c': return 1u;
+        case 'G': case 'g': return 2u;
+        case 'T': case 't': return 3u;
+        case 'N': case 'n': return 4u;
+        default: return 5u;
+    }
+}
+
+inline Endpoint fill_dna(const char* a, int m, const char* b, int n, int half, Scratch& sc) {
+    const int words = (n + width - 1) / width;
+    sc.half = half;
+    sc.stride = std::min(words, (2 * half + width + width - 1) / width);
+    const auto size = std::size_t(m) * sc.stride;
+    if (sc.traceback.size() < size) sc.traceback.resize(size);
+    sc.slopes.assign(words, {~Word{}, 0});
+    if (sc.matches.size() < 6u * (std::size_t)words) sc.matches.resize(6u * (std::size_t)words);
+    std::fill_n(sc.matches.data(), 6u * (std::size_t)words, Word{});
+    int indexed = 0;
+    Endpoint result{};
+    for (int i = 1; i <= m; ++i) {
+        const int lo = std::max(0, i - half - 1), hi = std::min(n, i + half);
+        if (lo >= hi) break;
+        const int first = lo / width, last = (hi - 1) / width;
+        const int until = std::min(n, (last + 1) * width);
+        for (; indexed < until; ++indexed) {
+            const unsigned sl = dna_slot(b[indexed]);
+            if (sl < 5u) sc.matches[sl * (std::size_t)words + (std::size_t)(indexed / width)] |= Word{1} << (indexed % width);
+        }
+        const unsigned sl_a = dna_slot(a[i - 1]);
+        const Word* const match = sc.matches.data() + sl_a * (std::size_t)words;
+        auto* row = sc.traceback.data() + std::size_t(i - 1) * sc.stride;
+        Word cp = 1, cn = 0;
+        for (int w = first; w <= last; ++w) {
+            const int start = w == first ? lo % width : 0;
+            const int end = w == last ? (hi - 1) % width + 1 : width;
+            const Word valid = (~Word{} << start) & (~Word{} >> (width - end));
+            const Word eq = match[w] & valid;
+            const Word hp = sc.slopes[w].positive & valid, hn = sc.slopes[w].negative & valid;
+            const Word g = eq | hn | cn;
+            const Word z = g | ((((g & hp) + hp) ^ hp));
+            const Word next_n = z & hp, next_p = hn | ~(z | hp);
+            const Word vn = (next_n << 1) | cn, vp = (next_p << 1) | cp;
+            row[w - first] = {hn & ~eq, vn & ~(eq | hn)};
+            cp = next_p >> (width - 1);
+            cn = next_n >> (width - 1);
+            const Word pos = vn | ~(z | vp), neg = z & vp;
+            sc.slopes[w] = {pos | ~valid, neg & valid};
+        }
+    }
+    result.i = m; result.j = n; result.rows = m;
+    return result;
+}
 } // namespace carina::v10::edit_band

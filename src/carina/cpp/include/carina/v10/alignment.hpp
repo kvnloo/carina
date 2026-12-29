@@ -49,9 +49,20 @@ static inline void ext_xdrop_end(
     int max_e = std::min(la, lb);
     if (max_e <= 0) return;
 
-    // 1. Fast exact-match walk first (handles 95% of HiFi read tips in O(tip) with 0 DP!)
+    // 1. Fast 8-byte exact-match walk first (handles 95% of HiFi read tips in O(tip/8) with 0 DP!)
     int eq = 0;
     if (!reverse_dir) {
+        while (eq + 8 <= max_e) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, A + eq, 8);
+            std::memcpy(&wb, B + eq, 8);
+            if (wa != wb) {
+                if constexpr (std::endian::native == std::endian::little) eq += (std::countr_zero(wa ^ wb) >> 3);
+                else eq += (std::countl_zero(wa ^ wb) >> 3);
+                break;
+            }
+            eq += 8;
+        }
         while (eq < max_e && A[eq] == B[eq]) ++eq;
     } else {
         while (eq < max_e && A[la - 1 - eq] == B[lb - 1 - eq]) ++eq;
@@ -313,6 +324,40 @@ static inline bool pol_align_rle_pair(
     raw_anc.erase(std::unique(raw_anc.begin(), raw_anc.end()), raw_anc.end());
     const int m = (int)raw_anc.size();
     if (m < 2) return false;
+
+    // Exact zero-gap diagonal fast path when all anchors sit on d0 and base sequences match with total run-length loss < 2*(open+step) = 16!
+    {
+        const int Lu0 = (int)RU.bases.size(), Lv0 = (int)RV.bases.size();
+        const int32_t d0 = raw_anc[0].first - raw_anc[0].second;
+        bool same_d = true;
+        for (int i = 1; i < m; ++i) {
+            if (raw_anc[i].first - raw_anc[i].second != d0) { same_d = false; break; }
+        }
+        if (same_d) {
+            const int u0 = std::max(0, (int)d0), v0 = u0 - (int)d0;
+            const int ovl = std::min(Lu0 - u0, Lv0 - v0);
+            if (ovl >= min_ovl_rle && (raw_anc.back().first - raw_anc.front().first + K_seed) >= min_ovl_rle / 2 &&
+                std::memcmp(RU.bases.data() + u0, RV.bases.data() + v0, (size_t)ovl) == 0) {
+                constexpr int kTwoGapThresh = 2 * ((PolGotohScratch::GE - PolGotohScratch::GO) + (2 - PolGotohScratch::GE));
+                int rloss = 0;
+                const uint16_t* const ur = RU.runs.data() + u0;
+                const uint16_t* const vr = RV.runs.data() + v0;
+                for (int k = 0; k < ovl && rloss < kTwoGapThresh; ++k) {
+                    const int d = std::abs((int)ur[k] - (int)vr[k]);
+                    rloss += (d < 2) ? d : 2;
+                }
+                if (rloss < kTwoGapThresh) {
+                    out.u_len = Lu0; out.v_len = Lv0;
+                    out.u_beg = u0; out.v_beg = v0;
+                    out.u_end = u0 + ovl; out.v_end = v0 + ovl;
+                    out.cigar.assign(1u, ((uint32_t)ovl << 2) | 0u);
+                    out.n_match = ovl; out.n_sub = 0; out.n_indel = 0;
+                    out.ident = 1.0;
+                    return true;
+                }
+            }
+        }
+    }
 
     sc.dp.assign((size_t)m, K_seed);
     sc.prev.assign((size_t)m, -1);

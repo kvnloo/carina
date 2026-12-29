@@ -1,6 +1,8 @@
 #pragma once
 
 #include "carina/common.hpp"
+#include "carina/v10/read_files.hpp"
+#include <future>
 #include "carina/packed_runs.hpp"
 #include "carina/parent_markers.hpp"
 
@@ -488,10 +490,9 @@ static inline bool load_reads(const std::vector<std::string>& paths, const std::
         carina::Hash128 h;
     };
     constexpr size_t kBatchBases = 64 << 20;
-    std::vector<std::pair<std::string, std::string>> batch; // bases, qualities
+    using Batch = std::vector<std::pair<std::string, std::string>>;
     std::vector<std::vector<Packed>> packed;
-    size_t in_batch = 0;
-    auto flush = [&] {
+    auto pack_batch = [&](const Batch& batch) {
         packed.resize(std::max(packed.size(), batch.size()));
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16)
         for (size_t i = 0; i < batch.size(); ++i) {
@@ -529,20 +530,28 @@ static inline bool load_reads(const std::vector<std::string>& paths, const std::
             for (const Packed& r : packed[i]) (r.len >= kLongRead ? longer : shorter).append_packed(r.bytes.data(), r.bytes.size(), r.len, r.rle_len, 0.0f, 0, r.flipped, r.h, 0, r.with_quality);
             packed[i].clear();
         }
-        batch.clear();
-        in_batch = 0;
     };
     for (const auto& path : paths) {
         size_t reads = 0;
-        const bool ok = visit_reads(path, [&](std::string&& s, std::string&& q) {
-            ++reads;
-            in_batch += s.size();
-            batch.emplace_back(std::move(s), std::move(q));
-            if (in_batch >= kBatchBases) flush();
-            return true;
-        });
-        flush();
-        if (!ok) {
+        carina::v10::ReadFile in;
+        in.open(path, n_threads);
+        auto read = [&in] {
+            Batch batch;
+            size_t bases = 0;
+            for (std::string s, q; bases < kBatchBases && in.next(s, q); ) {
+                if (s.empty()) continue;
+                bases += s.size();
+                batch.emplace_back(std::move(s), std::move(q));
+            }
+            return batch;
+        };
+        auto next = std::async(std::launch::async, read);
+        for (Batch batch = next.get(); !batch.empty(); batch = next.get()) {
+            next = std::async(std::launch::async, read);
+            reads += batch.size();
+            pack_batch(batch);
+        }
+        if (!in.ok()) {
             std::cerr << "[ERROR] Cannot open or read (corrupt/truncated input): " << path << "\n";
             return false;
         }

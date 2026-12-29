@@ -6,6 +6,9 @@
 #include "carina/v10/read_placements.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <unistd.h>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -168,6 +171,9 @@ void place_reads(const std::vector<carina::RLESeq>& contigs, const HpcIndex& idx
             from_there.clear();
             bool have_rev = false;
             for (const auto& g : groups) {
+                if (!placed.empty() && g.weight * 3ULL < groups[0].weight &&
+                    placed[0].aln.v_end - placed[0].aln.v_beg >= (L * 9) / 10 &&
+                    placed[0].aln.ident >= 1.0 - 2.0 * eps_hpc - 0.005) break;
                 if (g.rc && !have_rev) { reads.decode_rle_rc(rid, rev); have_rev = true; }
                 const auto& R = g.rc ? rev : fwd;
                 hits.expand(g.beg, g.end, anc);
@@ -265,113 +271,189 @@ public:
             }
         }
 
-        std::vector<ReadErrors::Counts> counts((size_t)std::max(1, n_threads));
+        static constexpr size_t kDetBlocks = 64u;
+        // Canonicalize differences inside judge() so any caller bucket/order/thread count gives bit-identical laws!
+        std::vector<std::vector<Difference>> canon_diffs(kinds.size());
+        for (size_t k = 0; k < kinds.size(); ++k) {
+            size_t tot_d = 0;
+            for (const auto& dv : kinds[k].differences) tot_d += dv.size();
+            auto& cd = canon_diffs[k];
+            cd.reserve(tot_d);
+            for (const auto& dv : kinds[k].differences) cd.insert(cd.end(), dv.begin(), dv.end());
+            auto cmp_d = [](const Difference& a, const Difference& b) {
+                if (a.cid != b.cid) return a.cid < b.cid;
+                if (a.at != b.at) return a.at < b.at;
+                if (a.n != b.n) return a.n < b.n;
+                if (a.m != b.m) return a.m < b.m;
+                const int cmp = std::memcmp(a.seq.data(), b.seq.data(), a.m);
+                if (cmp != 0) return cmp < 0;
+                if (a.mol_hash != b.mol_hash) return a.mol_hash < b.mol_hash;
+                return a.mol_id < b.mol_id;
+            };
+            const int st = std::min(std::max(1, n_threads), 16);
+            if (st <= 1 || cd.size() < 65536u) {
+                std::sort(cd.begin(), cd.end(), cmp_d);
+            } else {
+                const size_t nd = cd.size();
+                std::vector<size_t> bnd((size_t)st + 1u, 0u);
+                for (int t = 0; t <= st; ++t) bnd[(size_t)t] = ((size_t)t * nd) / (size_t)st;
+                #pragma omp parallel for num_threads(st) schedule(static, 1)
+                for (int t = 0; t < st; ++t) std::sort(cd.begin() + (ptrdiff_t)bnd[(size_t)t], cd.begin() + (ptrdiff_t)bnd[(size_t)t + 1u], cmp_d);
+                std::vector<Difference> tmp_d(nd);
+                bool in_tmp = false;
+                for (size_t step = 1u; step < (size_t)st; step <<= 1) {
+                    const size_t n_m = ((size_t)st + 2u * step - 1u) / (2u * step);
+                    #pragma omp parallel for num_threads(st) schedule(dynamic, 1)
+                    for (size_t m = 0; m < n_m; ++m) {
+                        const size_t c0 = m * 2u * step, c1 = std::min((size_t)st, c0 + step), c2 = std::min((size_t)st, c0 + 2u * step);
+                        const size_t i0 = bnd[c0], i1 = bnd[c1], i2 = bnd[c2];
+                        if (!in_tmp) {
+                            if (c1 < c2) std::merge(cd.begin() + (ptrdiff_t)i0, cd.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i2, tmp_d.begin() + (ptrdiff_t)i0, cmp_d);
+                            else std::copy(cd.begin() + (ptrdiff_t)i0, cd.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i0);
+                        } else {
+                            if (c1 < c2) std::merge(tmp_d.begin() + (ptrdiff_t)i0, tmp_d.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i1, tmp_d.begin() + (ptrdiff_t)i2, cd.begin() + (ptrdiff_t)i0, cmp_d);
+                            else std::copy(tmp_d.begin() + (ptrdiff_t)i0, tmp_d.begin() + (ptrdiff_t)i1, cd.begin() + (ptrdiff_t)i0);
+                        }
+                    }
+                    in_tmp = !in_tmp;
+                }
+                if (in_tmp) cd.swap(tmp_d);
+            }
+        }
+        std::vector<ReadErrors::Counts> counts(kDetBlocks);
         auto learn = [&](bool by_context, bool strand_specific) {
             for (size_t kind = 0; kind < kinds.size(); ++kind) {
                 const Elsewhere& there = kinds[kind];
+                const auto& dv = canon_diffs[kind];
+                const size_t nd_tot = dv.size();
+                const size_t np_tot = places.size();
                 #pragma omp parallel num_threads(n_threads)
                 {
                     ReadErrors::Scratch w;
-                    auto& n = counts[(size_t)omp_get_thread_num()];
-                    n = ReadErrors::Counts();
-                    #pragma omp for schedule(dynamic, 1) nowait
-                    for (size_t k = 0; k < there.differences.size(); ++k) {
-                        for (const auto& d : there.differences[k]) {
-                            const std::string_view sv(d.seq.data(), d.m);
-                            if (!strand_specific || d.mol_hash == 0) {
-                                errors[kind].show(contigs[d.cid].seq, d.at, d.n, sv, w, -HUGE_VAL, &n);
-                            } else {
-                                const size_t beside = (size_t)ReadErrors::kBeside;
-                                const size_t wlen = (size_t)d.n + 2 * beside;
-                                const std::string_view win(contigs[d.cid].seq.data() + d.at - beside, wlen);
-                                char rc_win_buf[64], rc_sv_buf[32];
-                                for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
-                                for (size_t bi = 0; bi < d.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d.m - 1u - bi]);
-                                const std::string_view rc_win(rc_win_buf, wlen), rc_sv(rc_sv_buf, d.m);
-                                const double stray = -HUGE_VAL;
-                                const double lp = errors[kind].show(win, beside, d.n, sv, w, stray, nullptr);
-                                const double lm = errors[kind].show(rc_win, beside, d.n, rc_sv, w, stray, nullptr);
-                                const double loo = std::clamp(mol_llr[d.mol_id] - (lp - lm), -30.0, 30.0);
-                                const double pi_p = 1.0 / (1.0 + std::exp(-loo));
-                                const double m = std::max(lp, lm);
-                                const double num_p = pi_p * std::exp(lp - m), num_m = (1.0 - pi_p) * std::exp(lm - m);
-                                const double gp = (num_p + num_m > 0.0) ? num_p / (num_p + num_m) : 0.5;
-                                if (gp > 1e-4) errors[kind].show(win, beside, d.n, sv, w, stray, &n, gp);
-                                if (1.0 - gp > 1e-4) errors[kind].show(rc_win, beside, d.n, rc_sv, w, stray, &n, 1.0 - gp);
-                            }
-                        }
-                    }
                     std::vector<double> lp_v, lm_v, rp_v, rm_v;
                     std::vector<uint32_t> ver_mark;
                     uint32_t stamp = 0;
-                    #pragma omp for schedule(dynamic, 16)
-                    for (size_t p = 0; p < places.size(); ++p) {
-                        const Place& at = places[p];
-                        if (!strand_specific || at.mol_obs.empty()) {
-                            const Around right_p(at, at.versions[at.right], false);
-                            double all = 0.0;
-                            for (const Shown& r : at.shown) if (r.kind == kind) {
-                                all += r.reads;
-                                right_p.show(errors[kind], at.versions[r.version], w, &n, r.reads / there.every);
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t blk = 0; blk < kDetBlocks; ++blk) {
+                        auto& n = counts[blk];
+                        n = ReadErrors::Counts();
+                        const size_t di0 = (blk * nd_tot) / kDetBlocks, di1 = ((blk + 1u) * nd_tot) / kDetBlocks;
+                        for (size_t di = di0; di < di1; ) {
+                            {
+                                const auto& d0 = dv[di];
+                                const std::string_view sv(d0.seq.data(), d0.m);
+                                if (!strand_specific || d0.mol_hash == 0) {
+                                    size_t dj = di + 1u;
+                                    while (dj < di1 && (!strand_specific || dv[dj].mol_hash == 0) &&
+                                           dv[dj].cid == d0.cid && dv[dj].at == d0.at && dv[dj].n == d0.n && dv[dj].m == d0.m &&
+                                           std::memcmp(dv[dj].seq.data(), d0.seq.data(), d0.m) == 0) ++dj;
+                                    errors[kind].show(contigs[d0.cid].seq, d0.at, d0.n, sv, w, -HUGE_VAL, &n, 1.0, false, (int64_t)(dj - di));
+                                    di = dj;
+                                } else {
+                                    const size_t beside = (size_t)ReadErrors::kBeside;
+                                    const size_t wlen = (size_t)d0.n + 2 * beside;
+                                    const std::string_view win(contigs[d0.cid].seq.data() + d0.at - beside, wlen);
+                                    char rc_win_buf[64]{}, rc_sv_buf[32]{};
+                                    for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
+                                    for (size_t bi = 0; bi < d0.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d0.m - 1u - bi]);
+                                    const std::string_view rc_win(rc_win_buf, wlen), rc_sv(rc_sv_buf, d0.m);
+                                    const double stray = -HUGE_VAL;
+                                    const double lp = errors[kind].show(win, beside, d0.n, sv, w, stray, nullptr);
+                                    const double lm = errors[kind].show(rc_win, beside, d0.n, rc_sv, w, stray, nullptr);
+                                    double sum_gp = 0.0, sum_gm = 0.0;
+                                    size_t dj = di;
+                                    while (dj < di1 && dv[dj].mol_hash != 0 &&
+                                           dv[dj].cid == d0.cid && dv[dj].at == d0.at && dv[dj].n == d0.n && dv[dj].m == d0.m &&
+                                           std::memcmp(dv[dj].seq.data(), d0.seq.data(), d0.m) == 0) {
+                                        const double loo = std::clamp(mol_llr[dv[dj].mol_id] - (lp - lm), -30.0, 30.0);
+                                        const double pi_p = 1.0 / (1.0 + std::exp(-loo));
+                                        const double m = std::max(lp, lm);
+                                        const double num_p = pi_p * std::exp(lp - m), num_m = (1.0 - pi_p) * std::exp(lm - m);
+                                        const double gp = (num_p + num_m > 0.0) ? num_p / (num_p + num_m) : 0.5;
+                                        if (gp > 1e-4) sum_gp += gp;
+                                        if (1.0 - gp > 1e-4) sum_gm += (1.0 - gp);
+                                        ++dj;
+                                    }
+                                    if (sum_gp > 0.0) errors[kind].show(win, beside, d0.n, sv, w, stray, &n, sum_gp);
+                                    if (sum_gm > 0.0) errors[kind].show(rc_win, beside, d0.n, rc_sv, w, stray, &n, sum_gm);
+                                    di = dj;
+                                }
                             }
-                            if (all > 0.0) {
-                                uint32_t c = 0;
+                        }
+                        const size_t stride_p = std::max<size_t>(1u, np_tot / 8192u);
+                        const double eff_every = there.every / (double)stride_p;
+                        const size_t np_str = (np_tot + stride_p - 1u) / stride_p;
+                        const size_t s0 = (blk * np_str) / kDetBlocks, s1 = ((blk + 1u) * np_str) / kDetBlocks;
+                        for (size_t si = s0; si < s1; ++si) {
+                            const size_t p = si * stride_p;
+                            const Place& at = places[p];
+                            if (!strand_specific || at.mol_obs.empty()) {
+                                const Around right_p(at, at.versions[at.right], false);
+                                right_p.prepare(w);
+                                double all = 0.0;
+                                for (const Shown& r : at.shown) if (r.kind == kind) {
+                                    all += r.reads;
+                                    right_p.show(errors[kind], at.versions[r.version], w, &n, r.reads / eff_every, true);
+                                }
+                                if (all > 0.0) {
+                                    uint32_t c = 0;
+                                    for (size_t i = 0; i < right_p.t.size(); ++i) {
+                                        c = ReadErrors::extend(c, right_p.t[i]);
+                                        if (i >= right_p.beg + ReadErrors::kBeside && i < right_p.beg + right_p.size + ReadErrors::kBeside) n.see(c, all / eff_every);
+                                    }
+                                }
+                            } else {
+                                bool any_k = false;
+                                for (const MolObs& o : at.mol_obs) if (o.kind == kind) { any_k = true; break; }
+                                if (!any_k) continue;
+                                const Around right_p(at, at.versions[at.right], false);
+                                const Around right_m(at, at.versions[at.right], true);
+                                const auto& rc_vers = all_rc_vers[p];
+                                const size_t V = at.versions.size();
+                                if (lp_v.size() < V) { lp_v.resize(V); lm_v.resize(V); rp_v.resize(V); rm_v.resize(V); ver_mark.resize(V, 0u); }
+                                if (++stamp == 0u) { std::fill(ver_mark.begin(), ver_mark.end(), 0u); stamp = 1u; }
+                                double all_p = 0.0, all_m = 0.0;
+                                for (const MolObs& o : at.mol_obs) {
+                                    if (o.kind != kind) continue;
+                                    const size_t v = o.version;
+                                    if (ver_mark[v] != stamp) {
+                                        ver_mark[v] = stamp;
+                                        lp_v[v] = right_p.show(errors[kind], at.versions[v], w);
+                                        lm_v[v] = right_m.show(errors[kind], rc_vers[v], w);
+                                        rp_v[v] = 0.0;
+                                        rm_v[v] = 0.0;
+                                    }
+                                    const double lp = lp_v[v], lm = lm_v[v];
+                                    const double loo = std::clamp(mol_llr[o.mol_id] - o.weight() * (lp - lm), -30.0, 30.0);
+                                    const double pi_p = 1.0 / (1.0 + std::exp(-loo));
+                                    const double m = std::max(lp, lm);
+                                    const double np = pi_p * std::exp(lp - m), nm = (1.0 - pi_p) * std::exp(lm - m);
+                                    const double gp = (np + nm > 0.0) ? np / (np + nm) : 0.5;
+                                    const double ow = o.weight();
+                                    rp_v[v] += ow * gp;
+                                    rm_v[v] += ow * (1.0 - gp);
+                                    all_p += ow * gp;
+                                    all_m += ow * (1.0 - gp);
+                                }
+                                for (size_t v = 0; v < V; ++v) {
+                                    if (ver_mark[v] != stamp) continue;
+                                    if (rp_v[v] > 1e-4) right_p.show(errors[kind], at.versions[v], w, &n, rp_v[v] / eff_every);
+                                    if (rm_v[v] > 1e-4) right_m.show(errors[kind], rc_vers[v], w, &n, rm_v[v] / eff_every);
+                                }
+                                uint32_t cp = 0, cm = 0;
                                 for (size_t i = 0; i < right_p.t.size(); ++i) {
-                                    c = ReadErrors::extend(c, right_p.t[i]);
-                                    if (i >= right_p.beg + ReadErrors::kBeside && i < right_p.beg + right_p.size + ReadErrors::kBeside) n.see(c, all / there.every);
+                                    cp = ReadErrors::extend(cp, right_p.t[i]);
+                                    if (i >= right_p.beg + ReadErrors::kBeside && i < right_p.beg + right_p.size + ReadErrors::kBeside) n.see(cp, all_p / eff_every);
                                 }
-                            }
-                        } else {
-                            bool any_k = false;
-                            for (const MolObs& o : at.mol_obs) if (o.kind == kind) { any_k = true; break; }
-                            if (!any_k) continue;
-                            const Around right_p(at, at.versions[at.right], false);
-                            const Around right_m(at, at.versions[at.right], true);
-                            const auto& rc_vers = all_rc_vers[p];
-                            const size_t V = at.versions.size();
-                            if (lp_v.size() < V) { lp_v.resize(V); lm_v.resize(V); rp_v.resize(V); rm_v.resize(V); ver_mark.resize(V, 0u); }
-                            if (++stamp == 0u) { std::fill(ver_mark.begin(), ver_mark.end(), 0u); stamp = 1u; }
-                            double all_p = 0.0, all_m = 0.0;
-                            for (const MolObs& o : at.mol_obs) {
-                                if (o.kind != kind) continue;
-                                const size_t v = o.version;
-                                if (ver_mark[v] != stamp) {
-                                    ver_mark[v] = stamp;
-                                    lp_v[v] = right_p.show(errors[kind], at.versions[v], w);
-                                    lm_v[v] = right_m.show(errors[kind], rc_vers[v], w);
-                                    rp_v[v] = 0.0;
-                                    rm_v[v] = 0.0;
+                                for (size_t i = 0; i < right_m.t.size(); ++i) {
+                                    cm = ReadErrors::extend(cm, right_m.t[i]);
+                                    if (i >= right_m.beg + ReadErrors::kBeside && i < right_m.beg + right_m.size + ReadErrors::kBeside) n.see(cm, all_m / eff_every);
                                 }
-                                const double lp = lp_v[v], lm = lm_v[v];
-                                const double loo = std::clamp(mol_llr[o.mol_id] - (lp - lm), -30.0, 30.0);
-                                const double pi_p = 1.0 / (1.0 + std::exp(-loo));
-                                const double m = std::max(lp, lm);
-                                const double np = pi_p * std::exp(lp - m), nm = (1.0 - pi_p) * std::exp(lm - m);
-                                const double gp = (np + nm > 0.0) ? np / (np + nm) : 0.5;
-                                const double ow = o.weight();
-                                rp_v[v] += ow * gp;
-                                rm_v[v] += ow * (1.0 - gp);
-                                all_p += ow * gp;
-                                all_m += ow * (1.0 - gp);
-                            }
-                            for (size_t v = 0; v < V; ++v) {
-                                if (ver_mark[v] != stamp) continue;
-                                if (rp_v[v] > 1e-4) right_p.show(errors[kind], at.versions[v], w, &n, rp_v[v] / there.every);
-                                if (rm_v[v] > 1e-4) right_m.show(errors[kind], rc_vers[v], w, &n, rm_v[v] / there.every);
-                            }
-                            uint32_t cp = 0, cm = 0;
-                            for (size_t i = 0; i < right_p.t.size(); ++i) {
-                                cp = ReadErrors::extend(cp, right_p.t[i]);
-                                if (i >= right_p.beg + ReadErrors::kBeside && i < right_p.beg + right_p.size + ReadErrors::kBeside) n.see(cp, all_p / there.every);
-                            }
-                            for (size_t i = 0; i < right_m.t.size(); ++i) {
-                                cm = ReadErrors::extend(cm, right_m.t[i]);
-                                if (i >= right_m.beg + ReadErrors::kBeside && i < right_m.beg + right_m.size + ReadErrors::kBeside) n.see(cm, all_m / there.every);
                             }
                         }
                     }
                 }
-                for (size_t k = 1; k < counts.size(); ++k) counts[0] += counts[k];
+                for (size_t k = 1; k < kDetBlocks; ++k) counts[0] += counts[k];
                 counts[0] += strand_specific ? over_ds[kind] : there.over;
                 errors[kind].learn(counts[0], there.depth, by_context, strand_specific);
             }
@@ -391,19 +473,28 @@ public:
                     auto& loc = tl_d[(size_t)omp_get_thread_num()];
                     #pragma omp for schedule(dynamic, 1) nowait
                     for (size_t k = 0; k < there.differences.size(); ++k) {
-                        for (const auto& d : there.differences[k]) {
-                            if (d.mol_hash == 0) continue;
+                        const auto& dv = there.differences[k];
+                        for (size_t di = 0; di < dv.size(); ) {
+                            const auto& d = dv[di];
+                            if (d.mol_hash == 0) { ++di; continue; }
                             const size_t beside = (size_t)ReadErrors::kBeside;
                             const size_t wlen = (size_t)d.n + 2 * beside;
                             const std::string_view win(contigs[d.cid].seq.data() + d.at - beside, wlen);
                             const std::string_view sv(d.seq.data(), d.m);
-                            char rc_win_buf[64], rc_sv_buf[32];
+                            char rc_win_buf[64]{}, rc_sv_buf[32]{};
                             for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
                             for (size_t bi = 0; bi < d.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d.m - 1u - bi]);
                             const double lp = errors[kind].show(win, beside, d.n, sv, w, -HUGE_VAL, nullptr);
                             const double lm = errors[kind].show(std::string_view(rc_win_buf, wlen), beside, d.n, std::string_view(rc_sv_buf, d.m), w, -HUGE_VAL, nullptr);
                             const float dl = (float)(lp - lm);
-                            if (dl != 0.0f) loc.push_back({d.mol_id, dl});
+                            size_t dj = di;
+                            while (dj < dv.size() && dv[dj].mol_hash != 0 &&
+                                   dv[dj].cid == d.cid && dv[dj].at == d.at && dv[dj].n == d.n && dv[dj].m == d.m &&
+                                   std::memcmp(dv[dj].seq.data(), d.seq.data(), d.m) == 0) {
+                                if (dl != 0.0f) loc.push_back({dv[dj].mol_id, dl});
+                                ++dj;
+                            }
+                            di = dj;
                         }
                     }
                     std::vector<float> dv;
@@ -452,9 +543,11 @@ public:
         choose(places, n_threads, false, mol_llr);
         if (!use_latent_strand) {
             learn(true, false);
+            std::array<size_t, 2> before_moved{SIZE_MAX, SIZE_MAX};
             for (int round = 1; round < 20; ++round) {
                 const size_t moved = choose(places, n_threads, false, mol_llr);
-                if (round > 1 && moved == 0) break;
+                if (round > 1 && (moved == 0 || (round > 2 && moved >= before_moved[1]))) break;
+                before_moved = {moved, before_moved[0]};
                 learn(true, false);
             }
             return;
@@ -548,18 +641,260 @@ public:
         for (size_t p = 0; p < places.size(); ++p) { ll_sym += pl_sym[p]; ll_str_loo += pl_str[p]; }
         if (!(ll_str_loo > ll_sym)) {
             errors = errors_sym;
+            std::array<size_t, 2> before_moved{SIZE_MAX, SIZE_MAX};
             for (int round = 1; round < 20; ++round) {
                 const size_t moved = choose(places, n_threads, false, mol_llr);
-                if (round > 1 && moved == 0) break;
+                if (round > 1 && (moved == 0 || (round > 2 && moved >= before_moved[1]))) break;
+                before_moved = {moved, before_moved[0]};
                 learn(true, false);
             }
             return;
         }
         std::vector<uint32_t> prev_r1(places.size(), 0u), prev_r2(places.size(), 0u);
+        std::array<size_t, 2> before_moved{SIZE_MAX, SIZE_MAX};
+        bool errors_frozen = false;
+        std::vector<int64_t> base_diff_fp;
+        std::vector<std::vector<uint32_t>> p_orders;
+        std::vector<std::vector<uint32_t>> p_obs_keys; // sorted unique ((kind << 24) | version) — zero overflow at >=256 versions!
+        std::vector<std::vector<uint32_t>> p_obs_slot; // parallel to at.mol_obs: compact slot index into p_obs_keys[p]!
+        std::vector<size_t> tbl_off;
+        std::vector<float> tbl_lp, tbl_lm;
+        constexpr double kLlrScaleF = 1048576.0;
+
+        auto freeze_error_tables = [&]() {
+            const int nt_f = std::max(1, n_threads);
+            base_diff_fp.assign(n_molecules, 0);
+            std::vector<std::vector<std::pair<uint32_t, float>>> tl_bd((size_t)nt_f);
+            for (size_t kind = 0; kind < kinds.size(); ++kind) {
+                const auto& dv = canon_diffs[kind];
+                const size_t nd_tot = dv.size();
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    ReadErrors::Scratch w;
+                    auto& loc = tl_bd[(size_t)omp_get_thread_num()];
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t blk = 0; blk < kDetBlocks; ++blk) {
+                        const size_t di0 = (blk * nd_tot) / kDetBlocks, di1 = ((blk + 1u) * nd_tot) / kDetBlocks;
+                        for (size_t di = di0; di < di1; ) {
+                            const auto& d = dv[di];
+                            if (d.mol_hash == 0) { ++di; continue; }
+                            const size_t beside = (size_t)ReadErrors::kBeside;
+                            const size_t wlen = (size_t)d.n + 2 * beside;
+                            const std::string_view win(contigs[d.cid].seq.data() + d.at - beside, wlen);
+                            const std::string_view sv(d.seq.data(), d.m);
+                            char rc_win_buf[64]{}, rc_sv_buf[32]{};
+                            for (size_t bi = 0; bi < wlen; ++bi) rc_win_buf[bi] = carina::comp_base(win[wlen - 1u - bi]);
+                            for (size_t bi = 0; bi < d.m; ++bi) rc_sv_buf[bi] = carina::comp_base(sv[d.m - 1u - bi]);
+                            const double lp = errors[kind].show(win, beside, d.n, sv, w, -HUGE_VAL, nullptr);
+                            const double lm = errors[kind].show(std::string_view(rc_win_buf, wlen), beside, d.n, std::string_view(rc_sv_buf, d.m), w, -HUGE_VAL, nullptr);
+                            const float dl = (float)(lp - lm);
+                            size_t dj = di;
+                            while (dj < di1 && dv[dj].mol_hash != 0 &&
+                                   dv[dj].cid == d.cid && dv[dj].at == d.at && dv[dj].n == d.n && dv[dj].m == d.m &&
+                                   std::memcmp(dv[dj].seq.data(), d.seq.data(), d.m) == 0) {
+                                if (dl != 0.0f) loc.push_back({dv[dj].mol_id, dl});
+                                ++dj;
+                            }
+                            di = dj;
+                        }
+                    }
+                }
+            }
+            for (const auto& loc : tl_bd) {
+                for (const auto& [mid, dl] : loc) base_diff_fp[mid] += std::llround(std::clamp((double)dl, -1e6, 1e6) * kLlrScaleF);
+            }
+            std::vector<std::vector<Difference>>().swap(canon_diffs);
+            carina::trim_heap();
+
+            // Compact lazy table over distinct observed (kind, version) pairs (< 20 MB RAM; -40 nat pruned!).
+            p_orders.resize(places.size());
+            p_obs_keys.resize(places.size());
+            p_obs_slot.resize(places.size());
+            tbl_off.assign(places.size() + 1u, 0u);
+            for (size_t p = 0; p < places.size(); ++p) {
+                Place& at = places[p];
+                std::sort(at.shown.begin(), at.shown.end(), [&](const Shown& x, const Shown& y) {
+                    if (x.reads != y.reads) return x.reads > y.reads;
+                    if (x.version != y.version) return at.versions[x.version] < at.versions[y.version];
+                    return x.kind < y.kind;
+                });
+                auto& ord = p_orders[p];
+                ord.assign(1u, 0u);
+                std::array<size_t, kKinds> taken{};
+                for (const Shown& r : at.shown) {
+                    if (r.version == 0u || taken[r.kind]++ >= kMostVersions) continue;
+                    if (std::find(ord.begin(), ord.end(), r.version) == ord.end()) ord.push_back(r.version);
+                }
+                auto& ukeys = p_obs_keys[p];
+                ukeys.clear();
+                if (!at.mol_obs.empty()) {
+                    ukeys.reserve(at.mol_obs.size());
+                    for (const MolObs& o : at.mol_obs) ukeys.push_back(((uint32_t)o.kind << 24) | (uint32_t)o.version);
+                    std::sort(ukeys.begin(), ukeys.end());
+                    ukeys.erase(std::unique(ukeys.begin(), ukeys.end()), ukeys.end());
+                    auto& slots = p_obs_slot[p];
+                    slots.resize(at.mol_obs.size());
+                    for (size_t oi = 0; oi < at.mol_obs.size(); ++oi) {
+                        const uint32_t kv = ((uint32_t)at.mol_obs[oi].kind << 24) | (uint32_t)at.mol_obs[oi].version;
+                        slots[oi] = (uint32_t)(std::lower_bound(ukeys.begin(), ukeys.end(), kv) - ukeys.begin());
+                    }
+                }
+                tbl_off[p + 1u] = tbl_off[p] + ord.size() * ukeys.size();
+            }
+            const float nan_f = std::numeric_limits<float>::quiet_NaN();
+            tbl_lp.assign(tbl_off.back(), nan_f);
+            tbl_lm.assign(tbl_off.back(), nan_f);
+            errors_frozen = true;
+        };
+
+        auto eval_frozen_slot = [&](size_t p, size_t ci, size_t ui, const Around& hp, const Around& hm, ReadErrors::Scratch& wp, ReadErrors::Scratch& wm) {
+            const Place& at = places[p];
+            const size_t U = p_obs_keys[p].size(), idx = tbl_off[p] + ci * U + ui;
+            if (!std::isnan(tbl_lp[idx])) return;
+            const uint32_t kv = p_obs_keys[p][ui];
+            const size_t k = (size_t)(kv >> 24), v = (size_t)(kv & 0xFFFFFFu);
+            tbl_lp[idx] = (float)hp.show(errors[k], at.versions[v], wp, nullptr, 1.0, true);
+            tbl_lm[idx] = (float)hm.show(errors[k], all_rc_vers[p][v], wm, nullptr, 1.0, true);
+        };
+
+        auto run_frozen_round = [&]() -> size_t {
+            const int nt_f = std::max(1, n_threads);
+            std::vector<int64_t> mol_fp = base_diff_fp;
+            std::vector<std::vector<std::pair<uint32_t, float>>> tl_pd((size_t)nt_f);
+            #pragma omp parallel num_threads(n_threads)
+            {
+                ReadErrors::Scratch wp, wm;
+                auto& loc = tl_pd[(size_t)omp_get_thread_num()];
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t p = 0; p < places.size(); ++p) {
+                    const auto& ukeys = p_obs_keys[p];
+                    if (ukeys.empty()) continue;
+                    const Place& at = places[p];
+                    const auto& ord = p_orders[p];
+                    const size_t ci_cur = (size_t)(std::find(ord.begin(), ord.end(), (uint32_t)at.right) - ord.begin());
+                    if (ci_cur >= ord.size()) continue;
+                    const size_t U = ukeys.size(), base = tbl_off[p] + ci_cur * U;
+                    if (std::isnan(tbl_lp[base])) {
+                        const Around hp(at, at.versions[ord[ci_cur]], false), hm(at, at.versions[ord[ci_cur]], true);
+                        hp.prepare(wp); hm.prepare(wm);
+                        for (size_t ui = 0; ui < U; ++ui) eval_frozen_slot(p, ci_cur, ui, hp, hm, wp, wm);
+                    } else {
+                        for (size_t ui = 0; ui < U; ++ui) {
+                            if (std::isnan(tbl_lp[base + ui])) {
+                                const Around hp(at, at.versions[ord[ci_cur]], false), hm(at, at.versions[ord[ci_cur]], true);
+                                hp.prepare(wp); hm.prepare(wm);
+                                for (size_t uj = ui; uj < U; ++uj) eval_frozen_slot(p, ci_cur, uj, hp, hm, wp, wm);
+                                break;
+                            }
+                        }
+                    }
+                    const auto& slots = p_obs_slot[p];
+                    for (size_t oi = 0; oi < at.mol_obs.size(); ++oi) {
+                        const MolObs& o = at.mol_obs[oi];
+                        const size_t idx = base + (size_t)slots[oi];
+                        const float dl = tbl_lp[idx] - tbl_lm[idx];
+                        if (dl != 0.0f) loc.push_back({o.mol_id, (float)o.weight() * dl});
+                    }
+                }
+            }
+            for (const auto& loc : tl_pd) {
+                for (const auto& [mid, dl] : loc) mol_fp[mid] += std::llround(std::clamp((double)dl, -1e6, 1e6) * kLlrScaleF);
+            }
+            for (size_t m = 0; m < n_molecules; ++m) mol_llr[m] = (double)mol_fp[m] * (1.0 / kLlrScaleF);
+
+            size_t moved = 0;
+            std::vector<double> is_wrong(places.size(), 0.0);
+            #pragma omp parallel num_threads(n_threads) reduction(+:moved)
+            {
+                ReadErrors::Scratch wp, wm;
+                std::vector<double> odds;
+                #pragma omp for schedule(dynamic, 64)
+                for (size_t p = 0; p < places.size(); ++p) {
+                    Place& at = places[p];
+                    const auto& ord = p_orders[p];
+                    if (ord.size() == 1u) {
+                        is_wrong[p] = 0.0;
+                        moved += (at.right != 0u);
+                        at.right = 0u;
+                        continue;
+                    }
+                    odds.assign(ord.size(), 0.0);
+                    const double chg = changed_[at.run_only ? 1 : 0];
+                    const size_t last = (size_t)(std::find(ord.begin(), ord.end(), (uint32_t)at.right) - ord.begin());
+                    if (at.mol_obs.empty()) {
+                        double most = -HUGE_VAL;
+                        for (size_t k = 0; k < ord.size(); ++k) {
+                            const size_t c = k == 0 ? last : k <= last ? k - 1 : k;
+                            const Around here(at, at.versions[ord[c]], false);
+                            here.prepare(wp);
+                            odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, ord.size() - 1));
+                            for (const Shown& r : at.shown) {
+                                if (odds[c] < most - 40.0) break;
+                                odds[c] += r.reads * here.show(errors[r.kind], at.versions[r.version], wp, nullptr, 1.0, true);
+                            }
+                            most = std::max(most, odds[c]);
+                        }
+                    } else {
+                        const size_t U = p_obs_keys[p].size();
+                        const auto& slots = p_obs_slot[p];
+                        const size_t cur_base = tbl_off[p] + last * U;
+                        double most = -HUGE_VAL;
+                        for (size_t ki = 0; ki < ord.size(); ++ki) {
+                            const size_t c = ki == 0 ? last : ki <= last ? ki - 1 : ki;
+                            const size_t c_base = tbl_off[p] + c * U;
+                            const Around hp_c(at, at.versions[ord[c]], false), hm_c(at, at.versions[ord[c]], true);
+                            bool prep_c = false;
+                            odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, ord.size() - 1));
+                            for (size_t oi = 0; oi < at.mol_obs.size(); ++oi) {
+                                if (odds[c] < most - 40.0) break;
+                                const MolObs& o = at.mol_obs[oi];
+                                const size_t sl = (size_t)slots[oi];
+                                if (std::isnan(tbl_lp[c_base + sl])) {
+                                    if (!prep_c) { hp_c.prepare(wp); hm_c.prepare(wm); prep_c = true; }
+                                    eval_frozen_slot(p, c, sl, hp_c, hm_c, wp, wm);
+                                }
+                                const double lp = (double)tbl_lp[c_base + sl], lm = (double)tbl_lm[c_base + sl];
+                                const double ow = o.weight();
+                                if (lp == lm) {
+                                    odds[c] += ow * lp;
+                                } else {
+                                    const double dl_cur = (double)tbl_lp[cur_base + sl] - (double)tbl_lm[cur_base + sl];
+                                    const double loo = std::clamp(mol_llr[o.mol_id] - ow * dl_cur, -30.0, 30.0);
+                                    odds[c] += ow * (lm + log1p_exp_fast(loo + (lp - lm)) - log1p_exp_fast(loo));
+                                }
+                            }
+                            most = std::max(most, odds[c]);
+                        }
+                    }
+                    const size_t best = (size_t)(std::max_element(odds.begin(), odds.end()) - odds.begin());
+                    double all_o = 0.0;
+                    for (const double x : odds) all_o += std::exp(x - odds[best]);
+                    is_wrong[p] = 1.0 - std::exp(odds[0] - odds[best]) / all_o;
+                    moved += ord[best] != at.right;
+                    at.right = ord[best];
+                }
+            }
+            std::array<double, 2> wrong{0.0, 0.0};
+            std::array<size_t, 2> cnt{0, 0};
+            for (size_t p = 0; p < places.size(); ++p) {
+                const size_t b = places[p].run_only ? 1 : 0;
+                wrong[b] += is_wrong[p];
+                ++cnt[b];
+            }
+            for (size_t b = 0; b < 2; ++b) changed_[b] = (wrong[b] + 1.0) / ((double)cnt[b] + 2.0);
+            return moved;
+        };
+
         for (int round = 1; round < 20; ++round) {
-            if (round > 1) update_mol_llr();
-            const size_t moved = choose(places, n_threads, true, mol_llr, &all_rc_vers);
-            if (round > 2 && moved == 0) break;
+            size_t moved = 0;
+            if (!errors_frozen) {
+                if (round > 1) update_mol_llr();
+                moved = choose(places, n_threads, true, mol_llr, &all_rc_vers);
+            } else {
+                moved = run_frozen_round();
+            }
+            if (round > 2 && (moved == 0 || (round > 3 && moved >= before_moved[1]))) break;
+            before_moved = {moved, before_moved[0]};
             bool cyc = (round > 3);
             if (cyc) {
                 for (size_t p = 0; p < places.size(); ++p) if ((uint32_t)places[p].right != prev_r2[p]) { cyc = false; break; }
@@ -567,7 +902,10 @@ public:
             if (cyc) break; // exact 2-cycle detection: prevents oscillating sites spinning 19 rounds
             prev_r2.swap(prev_r1);
             for (size_t p = 0; p < places.size(); ++p) prev_r1[p] = (uint32_t)places[p].right;
-            learn(true, true);
+            if (!errors_frozen) {
+                learn(true, true);
+                freeze_error_tables();
+            }
         }
     }
 
@@ -580,27 +918,57 @@ private:
 
     // A place with one of its versions (on +contig or reverse-complemented -contig pore strand).
     struct Around {
-        std::string t;
-        size_t beg, size;
+        char buf_[128]{};
+        std::string heap_;
+        std::string_view t{};
+        size_t beg = 0, size = 0;
         Around(const Place& at, const std::string& version, bool minus = false)
-            : t(minus ? (carina::revcomp(at.behind) + carina::revcomp(version) + carina::revcomp(at.before))
-                      : (at.before + version + at.behind)),
-              beg(minus ? at.behind.size() : at.before.size()),
-              size(version.size()) {}
+            : beg(minus ? at.behind.size() : at.before.size()),
+              size(version.size()) {
+            const size_t tot_len = at.before.size() + version.size() + at.behind.size();
+            char* dst = nullptr;
+            if (tot_len <= sizeof(buf_)) {
+                dst = buf_;
+            } else {
+                heap_.resize(tot_len);
+                dst = heap_.data();
+            }
+            if (!minus) {
+                if (!at.before.empty()) std::memcpy(dst, at.before.data(), at.before.size());
+                if (!version.empty()) std::memcpy(dst + at.before.size(), version.data(), version.size());
+                if (!at.behind.empty()) std::memcpy(dst + at.before.size() + version.size(), at.behind.data(), at.behind.size());
+            } else {
+                size_t pos = 0;
+                for (size_t i = at.behind.size(); i-- > 0; ) dst[pos++] = carina::comp_base(at.behind[i]);
+                for (size_t i = version.size(); i-- > 0; ) dst[pos++] = carina::comp_base(version[i]);
+                for (size_t i = at.before.size(); i-- > 0; ) dst[pos++] = carina::comp_base(at.before[i]);
+            }
+            t = std::string_view(dst, tot_len);
+        }
+        Around(const Around&) = delete;
+        Around& operator=(const Around&) = delete;
         // ln of the probability that a read from here shows `v`, or a stray one. `counts`: the errors expected in so many reads are added.
-        double show(const ReadErrors& errors, const std::string& v, ReadErrors::Scratch& w, ReadErrors::Counts* counts = nullptr, double reads = 1.0) const {
-            return errors.show(t, beg, size, v, w, std::log(kStray) - std::log(4.0) * (double)v.size(), counts, reads);
+        void prepare(ReadErrors::Scratch& w) const { ReadErrors::prepare_contexts(t, beg, size, w); }
+        double show(const ReadErrors& errors, const std::string& v, ReadErrors::Scratch& w, ReadErrors::Counts* counts = nullptr, double reads = 1.0, bool ctx_ready = false) const {
+            return errors.show(t, beg, size, v, w, std::log(kStray) - std::log(4.0) * (double)v.size(), counts, reads, ctx_ready);
         }
     };
 
+    static inline double log1p_exp_fast(double x) noexcept {
+        if (x > 36.0) return x;
+        if (x < -36.0) return 0.0;
+        return x > 0.0 ? x + std::log1p(std::exp(-x)) : std::log1p(std::exp(x));
+    }
+
     // Takes the likeliest version of every place, and returns at how many places that is another one than before.
     size_t choose(std::vector<Place>& places, [[maybe_unused]] int n_threads, bool strand_specific, const std::vector<double>& mol_llr,
-                  const std::vector<std::vector<std::string>>* all_rc_vers = nullptr) {
+                  const std::vector<std::vector<std::string>>* all_rc_vers = nullptr, double* out_delta_ll = nullptr) {
         size_t moved = 0;
+        double delta_ll = 0.0;
         std::vector<double> is_wrong(places.size(), 0.0);
-        #pragma omp parallel num_threads(n_threads) reduction(+:moved)
+        #pragma omp parallel num_threads(n_threads) reduction(+:moved, delta_ll)
         {
-            ReadErrors::Scratch w;
+            ReadErrors::Scratch w, wm, whp, whm;
             std::vector<uint32_t> order;
             std::vector<double> odds;
             std::vector<double> lp_cur, lm_cur, lp_v, lm_v;
@@ -621,6 +989,12 @@ private:
                     if (r.version == 0u || taken[r.kind]++ >= kMostVersions) continue;
                     if (std::find(order.begin(), order.end(), r.version) == order.end()) order.push_back(r.version);
                 }
+                if (order.size() == 1u) {
+                    is_wrong[p] = 0.0;
+                    moved += (at.right != 0u);
+                    at.right = 0u;
+                    continue;
+                }
                 odds.assign(order.size(), 0.0);
                 const double chg = changed_[at.run_only ? 1 : 0];
                 const size_t last = (size_t)(std::find(order.begin(), order.end(), (uint32_t)at.right) - order.begin());
@@ -629,10 +1003,11 @@ private:
                     for (size_t k = 0; k < order.size(); ++k) {
                         const size_t c = k == 0 ? last : k <= last ? k - 1 : k;
                         const Around here(at, at.versions[order[c]], false);
+                        here.prepare(w);
                         odds[c] = std::log(c == 0 ? 1.0 - chg : chg / (double)std::max<size_t>(1, order.size() - 1));
                         for (const Shown& r : at.shown) {
                             if (odds[c] < most - 40.0) break;
-                            odds[c] += r.reads * here.show(errors[r.kind], at.versions[r.version], w);
+                            odds[c] += r.reads * here.show(errors[r.kind], at.versions[r.version], w, nullptr, 1.0, true);
                         }
                         most = std::max(most, odds[c]);
                     }
@@ -652,14 +1027,16 @@ private:
                     if (++cur_stamp == 0u) { std::fill(cur_mark.begin(), cur_mark.end(), 0u); cur_stamp = 1u; }
                     // Leave-one-out delta under current at.right — evaluated lazily ONLY for observed (kind, version)!
                     const Around cur_p(at, at.versions[at.right], false), cur_m(at, at.versions[at.right], true);
+                    cur_p.prepare(w); cur_m.prepare(wm);
                     double most = -HUGE_VAL;
                     for (size_t ki = 0; ki < order.size(); ++ki) {
-                        const size_t c = ki == 0 ? last : ki <= last ? ki - 1 : ki;
+                        const size_t c = ki == 0 ? last : ki <= last ? ki - 1 : (ki <= last ? ki - 1 : ki);
                         const bool is_cur = (order[c] == at.right);
                         Around here_p_buf(at, is_cur ? at.versions[0] : at.versions[order[c]], false);
                         Around here_m_buf(at, is_cur ? at.versions[0] : at.versions[order[c]], true);
                         const Around& here_p = is_cur ? cur_p : here_p_buf;
                         const Around& here_m = is_cur ? cur_m : here_m_buf;
+                        bool cand_prep = false;
                         if (!is_cur) {
                             if (++cand_stamp == 0u) { std::fill(cand_mark.begin(), cand_mark.end(), 0u); cand_stamp = 1u; }
                         }
@@ -669,8 +1046,8 @@ private:
                             const size_t idx = (size_t)o.kind * V + (size_t)o.version;
                             if (cur_mark[idx] != cur_stamp) {
                                 cur_mark[idx] = cur_stamp;
-                                lp_cur[idx] = cur_p.show(errors[o.kind], at.versions[o.version], w);
-                                lm_cur[idx] = cur_m.show(errors[o.kind], rc_vers[o.version], w);
+                                lp_cur[idx] = cur_p.show(errors[o.kind], at.versions[o.version], w, nullptr, 1.0, true);
+                                lm_cur[idx] = cur_m.show(errors[o.kind], rc_vers[o.version], wm, nullptr, 1.0, true);
                             }
                             double lp, lm;
                             if (is_cur) {
@@ -678,18 +1055,21 @@ private:
                                 lm = lm_cur[idx];
                             } else {
                                 if (cand_mark[idx] != cand_stamp) {
+                                    if (!cand_prep) { here_p.prepare(whp); here_m.prepare(whm); cand_prep = true; }
                                     cand_mark[idx] = cand_stamp;
-                                    lp_v[idx] = here_p.show(errors[o.kind], at.versions[o.version], w);
-                                    lm_v[idx] = here_m.show(errors[o.kind], rc_vers[o.version], w);
+                                    lp_v[idx] = here_p.show(errors[o.kind], at.versions[o.version], whp, nullptr, 1.0, true);
+                                    lm_v[idx] = here_m.show(errors[o.kind], rc_vers[o.version], whm, nullptr, 1.0, true);
                                 }
                                 lp = lp_v[idx];
                                 lm = lm_v[idx];
                             }
                             const double ow = o.weight();
-                            const double loo = std::clamp(mol_llr[o.mol_id] - ow * (lp_cur[idx] - lm_cur[idx]), -30.0, 30.0);
-                            const double pi_p = 1.0 / (1.0 + std::exp(-loo));
-                            const double m = std::max(lp, lm);
-                            odds[c] += ow * (m + std::log(pi_p * std::exp(lp - m) + (1.0 - pi_p) * std::exp(lm - m)));
+                            if (lp == lm) {
+                                odds[c] += ow * lp;
+                            } else {
+                                const double loo = std::clamp(mol_llr[o.mol_id] - ow * (lp_cur[idx] - lm_cur[idx]), -30.0, 30.0);
+                                odds[c] += ow * (lm + log1p_exp_fast(loo + (lp - lm)) - log1p_exp_fast(loo));
+                            }
                         }
                         most = std::max(most, odds[c]);
                     }
@@ -698,10 +1078,14 @@ private:
                 double all = 0.0;
                 for (const double x : odds) all += std::exp(x - odds[best]);
                 is_wrong[p] = 1.0 - std::exp(odds[0] - odds[best]) / all;
-                moved += order[best] != at.right;
+                if (order[best] != at.right) {
+                    ++moved;
+                    if (last < odds.size()) delta_ll += std::max(0.0, odds[best] - odds[last]);
+                }
                 at.right = order[best];
             }
         }
+        if (out_delta_ll) *out_delta_ll = delta_ll;
         std::array<double, 2> wrong{0.0, 0.0};
         std::array<size_t, 2> cnt{0, 0};
         for (size_t p = 0; p < places.size(); ++p) {
@@ -719,7 +1103,7 @@ private:
 // Returns how many places have been changed.
 template <typename ContigT>
 inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std::vector<ReadKind>& kinds, const std::vector<uint8_t>* contig_hap, int n_threads,
-                                       std::vector<uint8_t>* contig_flipped = nullptr) {
+                                       std::vector<uint8_t>* contig_flipped = nullptr, const std::string& tmp_dir = "") {
     using namespace detail;
     const auto t0 = std::chrono::steady_clock::now();
     const size_t C = contigs.size(), Q = kinds.size();
@@ -800,9 +1184,42 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
     };
     auto share = [](double odds) { return (uint32_t)std::lround((double)kWhole / (1.0 + std::exp(-odds))); };
     const auto all = [](uint32_t, int32_t, int32_t) { return true; };
+    auto par_sort_det = [&](auto& vec, auto cmp) {
+        const size_t n = vec.size();
+        const int st = std::min(std::max(1, n_threads), 16);
+        if (st <= 1 || n < 65536u) { std::sort(vec.begin(), vec.end(), cmp); return; }
+        std::vector<size_t> bnd((size_t)st + 1u, 0u);
+        for (int t = 0; t <= st; ++t) bnd[(size_t)t] = ((size_t)t * n) / (size_t)st;
+        #pragma omp parallel for num_threads(st) schedule(static, 1)
+        for (int t = 0; t < st; ++t) std::sort(vec.begin() + (ptrdiff_t)bnd[(size_t)t], vec.begin() + (ptrdiff_t)bnd[(size_t)t + 1u], cmp);
+        std::decay_t<decltype(vec)> tmp(n);
+        bool in_tmp = false;
+        for (size_t step = 1u; step < (size_t)st; step <<= 1) {
+            const size_t n_m = ((size_t)st + 2u * step - 1u) / (2u * step);
+            #pragma omp parallel for num_threads(st) schedule(dynamic, 1)
+            for (size_t m = 0; m < n_m; ++m) {
+                const size_t c0 = m * 2u * step, c1 = std::min((size_t)st, c0 + step), c2 = std::min((size_t)st, c0 + 2u * step);
+                const size_t i0 = bnd[c0], i1 = bnd[c1], i2 = bnd[c2];
+                if (!in_tmp) {
+                    if (c1 < c2) std::merge(vec.begin() + (ptrdiff_t)i0, vec.begin() + (ptrdiff_t)i1, vec.begin() + (ptrdiff_t)i1, vec.begin() + (ptrdiff_t)i2, tmp.begin() + (ptrdiff_t)i0, cmp);
+                    else std::copy(vec.begin() + (ptrdiff_t)i0, vec.begin() + (ptrdiff_t)i1, tmp.begin() + (ptrdiff_t)i0);
+                } else {
+                    if (c1 < c2) std::merge(tmp.begin() + (ptrdiff_t)i0, tmp.begin() + (ptrdiff_t)i1, tmp.begin() + (ptrdiff_t)i1, tmp.begin() + (ptrdiff_t)i2, vec.begin() + (ptrdiff_t)i0, cmp);
+                    else std::copy(tmp.begin() + (ptrdiff_t)i0, tmp.begin() + (ptrdiff_t)i1, vec.begin() + (ptrdiff_t)i0);
+                }
+            }
+            in_tmp = !in_tmp;
+        }
+        if (in_tmp) vec.swap(tmp);
+    };
+
     struct PlacedSpan { uint32_t rid, cid; int32_t u_beg, u_end; };
+    struct DiskU1Hdr { uint32_t rid, cid; int32_t u_beg, u_end, v_beg, v_end; uint32_t cig_len; uint8_t rc, pad0, pad1, pad2; };
     std::vector<std::vector<std::vector<PlacedSpan>>> tl_pspans(Q, std::vector<std::vector<PlacedSpan>>((size_t)nt));
+    std::vector<std::vector<std::string>> p1_paths(Q, std::vector<std::string>((size_t)nt));
+    std::vector<uint8_t> use_p1_stream(Q, 0u);
     std::vector<std::vector<uint8_t>> diff_cnt(C);
+    const long pid_tag = (long)::getpid();
     for (size_t q = 0; q < Q; ++q) {
         const bool is_short = kinds[q].is_short;
         uint64_t in_reads = 0;
@@ -814,6 +1231,27 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
             over_cnt[q][c].assign(rle[c].bases.size() + 1, 0u);
             diff_cnt[c].assign(rle[c].bases.size() + 1, 0u);
         }
+        std::vector<FILE*> p1_fps((size_t)nt, nullptr);
+        if (!tmp_dir.empty() && kinds[q].reads->size() >= 4096u) {
+            std::error_code ec_p;
+            const auto pdir = std::filesystem::path(tmp_dir);
+            if (!pdir.empty() && std::filesystem::exists(pdir, ec_p)) {
+                bool ok_open = true;
+                for (int t = 0; t < nt; ++t) {
+                    p1_paths[q][(size_t)t] = (pdir / ("sv_p1_" + std::to_string(pid_tag) + "_" + std::to_string(q) + "_" + std::to_string(t) + ".bin")).string();
+                    p1_fps[(size_t)t] = std::fopen(p1_paths[q][(size_t)t].c_str(), "wb");
+                    if (!p1_fps[(size_t)t]) { ok_open = false; break; }
+                }
+                if (ok_open) use_p1_stream[q] = 1u;
+                else {
+                    for (int t = 0; t < nt; ++t) {
+                        if (p1_fps[(size_t)t]) { std::fclose(p1_fps[(size_t)t]); p1_fps[(size_t)t] = nullptr; }
+                        if (!p1_paths[q][(size_t)t].empty()) std::remove(p1_paths[q][(size_t)t].c_str());
+                    }
+                }
+            }
+        }
+        std::atomic<bool> p1_io_ok{true};
         std::vector<std::vector<std::pair<uint64_t, uint32_t>>> tl_ovf((size_t)nt);
         std::vector<size_t> tl_ovf_cap((size_t)nt, 262144u);
         place_reads(rle, index[q], kinds[q], contig_hap, (double)total, n_threads, all, [&](uint32_t rid, const carina::RLESeq& fwd, const carina::RLESeq& rev, const std::vector<PlacedRead>& placed, const std::vector<ReadPlacement>&, const PlacementOdds& from) {
@@ -823,9 +1261,21 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
             auto& ovf = tl_ovf[tid];
             size_t& ovf_cap = tl_ovf_cap[tid];
             auto& psp = tl_pspans[q][tid];
+            bool streamed_u1 = false;
+            if (use_p1_stream[q] && placed.size() == 1u && p1_io_ok.load(std::memory_order_relaxed)) {
+                const auto& a0 = placed[0];
+                const DiskU1Hdr hdr{rid, a0.cid, a0.aln.u_beg, a0.aln.u_end, a0.aln.v_beg, a0.aln.v_end, (uint32_t)a0.aln.cigar.size(), a0.rc, 0u, 0u, 0u};
+                FILE* fp = p1_fps[tid];
+                if (std::fwrite(&hdr, sizeof(DiskU1Hdr), 1u, fp) == 1u &&
+                    (hdr.cig_len == 0u || std::fwrite(a0.aln.cigar.data(), sizeof(uint32_t), hdr.cig_len, fp) == hdr.cig_len)) {
+                    streamed_u1 = true;
+                } else {
+                    p1_io_ok.store(false, std::memory_order_relaxed);
+                }
+            }
             for (size_t p = 0; p < placed.size(); ++p) {
                 const auto& at = placed[p];
-                psp.push_back({rid, at.cid, at.aln.u_beg, at.aln.u_end});
+                if (!streamed_u1) psp.push_back({rid, at.cid, at.aln.u_beg, at.aln.u_end});
                 auto& ov = over_cnt[q][at.cid];
                 auto& df = diff_cnt[at.cid];
                 const carina::RLESeq &T = rle[at.cid], &R = at.rc ? rev : fwd;
@@ -884,6 +1334,17 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
                 }
             }
         });
+        for (int t = 0; t < nt; ++t) {
+            if (p1_fps[(size_t)t]) {
+                if (std::fflush(p1_fps[(size_t)t]) != 0) p1_io_ok.store(false);
+                if (std::fclose(p1_fps[(size_t)t]) != 0) p1_io_ok.store(false);
+                p1_fps[(size_t)t] = nullptr;
+            }
+        }
+        if (use_p1_stream[q] && !p1_io_ok.load()) {
+            use_p1_stream[q] = 0u;
+            for (int t = 0; t < nt; ++t) if (!p1_paths[q][(size_t)t].empty()) std::remove(p1_paths[q][(size_t)t].c_str());
+        }
         for (auto& v : tl_ovf) fold_ovf(v);
         size_t tot_ovf = 0;
         for (const auto& v : tl_ovf) tot_ovf += v.size();
@@ -938,7 +1399,12 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
     std::vector<VersionPlace> places;
     std::vector<uint32_t> first(C + 1, 0u);
     for (size_t c = 0; c < C; ++c) { places.insert(places.end(), found[c].begin(), found[c].end()); first[c + 1] = (uint32_t)places.size(); }
-    if (places.empty()) return 0;
+    auto cleanup_p1_files = [&]() {
+        for (size_t q = 0; q < Q; ++q) {
+            for (const auto& pt : p1_paths[q]) if (!pt.empty()) std::remove(pt.c_str());
+        }
+    };
+    if (places.empty()) { cleanup_p1_files(); return 0; }
 
     // Precompute usual contig depth & background context coverage, then FREE over_cnt BEFORE Pass 2!
     std::vector<std::vector<double>> usual(Q, std::vector<double>(C, 0.0));
@@ -999,7 +1465,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
         for (uint32_t r = 0; r < (uint32_t)keep_rid.size(); ++r) if (keep_rid[r]) active_rids[q].push_back(r);
     }
     std::vector<std::vector<std::vector<PlacedSpan>>>().swap(tl_pspans);
-    for (size_t kind = 0; kind < Q; ++kind) place_reads(rle, index[kind], kinds[kind], contig_hap, (double)total, n_threads, over_a_place, [&](uint32_t, const carina::RLESeq& fwd, const carina::RLESeq& rev, const std::vector<PlacedRead>& placed, const std::vector<ReadPlacement>& there, const PlacementOdds& from) {
+    for (size_t kind = 0; kind < Q; ++kind) if (!active_rids[kind].empty()) place_reads(rle, index[kind], kinds[kind], contig_hap, (double)total, n_threads, over_a_place, [&](uint32_t, const carina::RLESeq& fwd, const carina::RLESeq& rev, const std::vector<PlacedRead>& placed, const std::vector<ReadPlacement>& there, const PlacementOdds& from) {
         const int L = (int)fwd.bases.size();
         const size_t tid = (size_t)omp_get_thread_num();
         auto& out = tl_shown[tid];
@@ -1059,10 +1525,82 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
                 if (op == 0u) v += len;
             }
         }
-    }, &active_rids[kind]);
+    }, (use_p1_stream[kind] || active_rids[kind].size() * 4u < kinds[kind].reads->size()) ? &active_rids[kind] : nullptr);
     std::vector<std::vector<uint32_t>>().swap(active_rids);
+    // FREE HpcIndex (1.2+ GiB) BEFORE streaming Pass-1 unique placements into tl_shown/tl_pools!
     std::vector<HpcIndex>().swap(index);
     carina::trim_heap();
+    for (size_t kind = 0; kind < Q; ++kind) {
+        if (!use_p1_stream[kind]) continue;
+        #pragma omp parallel num_threads(n_threads)
+        {
+            const size_t tid = (size_t)omp_get_thread_num();
+            auto& out = tl_shown[tid];
+            auto& pools = tl_pools[tid];
+            carina::RLESeq R;
+            carina_ext::FastAln aln_tmp;
+            std::vector<uint32_t> cig_buf;
+            #pragma omp for schedule(static, 1)
+            for (int t = 0; t < nt; ++t) {
+                const std::string& pth = p1_paths[kind][(size_t)t];
+                if (pth.empty()) continue;
+                FILE* fp = std::fopen(pth.c_str(), "rb");
+                if (fp) {
+                    DiskU1Hdr hdr{};
+                    while (std::fread(&hdr, sizeof(DiskU1Hdr), 1u, fp) == 1u) {
+                        if (hdr.cig_len > 0u) {
+                            if (cig_buf.size() < hdr.cig_len) cig_buf.resize(hdr.cig_len);
+                            if (std::fread(cig_buf.data(), sizeof(uint32_t), hdr.cig_len, fp) != hdr.cig_len) break;
+                        }
+                        if (!over_a_place(hdr.cid, hdr.u_beg, hdr.u_end)) continue;
+                        if (hdr.rc) kinds[kind].reads->decode_rle_rc(hdr.rid, R);
+                        else kinds[kind].reads->decode_rle(hdr.rid, R);
+                        const int L = (int)R.bases.size();
+                        aln_tmp.u_beg = hdr.u_beg; aln_tmp.u_end = hdr.u_end;
+                        aln_tmp.v_beg = hdr.v_beg; aln_tmp.v_end = hdr.v_end;
+                        const uint64_t mhash = placement_mol_hash(hdr.cid, aln_tmp, R);
+                        const auto last = places.begin() + first[hdr.cid + 1];
+                        auto it = std::partition_point(places.begin() + first[hdr.cid], last, [&](const VersionPlace& d) { return d.beg <= hdr.u_beg; });
+                        int32_t u = hdr.u_beg, v = hdr.v_beg, from_v = -1;
+                        auto take1 = [&](int32_t to_v) {
+                            if (from_v == 0 || to_v == L - 1) return;
+                            uint64_t slen = 0;
+                            for (int32_t k = from_v; k <= to_v; ++k) slen += R.runs[(size_t)k];
+                            if (slen > UINT32_MAX) return;
+                            if (pools.back().size() + slen > (size_t)UINT32_MAX) pools.emplace_back();
+                            std::string& pool = pools.back();
+                            const uint32_t off = (uint32_t)pool.size();
+                            const uint16_t pool_id = (uint16_t)(tid * 64u + (pools.size() - 1u));
+                            for (int32_t k = from_v; k <= to_v; ++k) pool.append((size_t)R.runs[(size_t)k], R.bases[(size_t)k]);
+                            out.push_back({mhash, (uint32_t)(it - places.begin()), off, (uint32_t)slen, pool_id, (uint16_t)kind, (float)HUGE_VAL, (float)HUGE_VAL});
+                        };
+                        for (uint32_t ci = 0; ci < hdr.cig_len; ++ci) {
+                            const uint32_t cop = cig_buf[ci];
+                            const uint32_t op = cop & 3u;
+                            const auto len = (int32_t)(cop >> 2);
+                            if (op == 1u) { v += len; continue; }
+                            for (; it != last; ) {
+                                if (from_v < 0) {
+                                    if (it->beg >= u + len) break;
+                                    if (op != 0u || it->beg < u) { ++it; continue; }
+                                    from_v = v + it->beg - u;
+                                }
+                                if (it->end - 1 >= u + len) break;
+                                if (op == 0u) take1(v + it->end - 1 - u);
+                                from_v = -1;
+                                ++it;
+                            }
+                            u += len;
+                            if (op == 0u) v += len;
+                        }
+                    }
+                    std::fclose(fp);
+                }
+                std::remove(pth.c_str());
+            }
+        }
+    }
+    cleanup_p1_files();
     auto seq_of = [&](const ShownVersion& r) noexcept -> std::string_view {
         const std::string& p = tl_pools[r.tid / 64u][r.tid % 64u];
         return std::string_view(p.data() + r.off, r.len);
@@ -1073,7 +1611,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
     shown.reserve(tot_shown);
     for (auto& v : tl_shown) { shown.insert(shown.end(), v.begin(), v.end()); std::vector<ShownVersion>().swap(v); }
     std::vector<std::vector<ShownVersion>>().swap(tl_shown);
-    // Filter out differences that lie inside placed sites first, then build canonical sorted molecule table.
+    // Filter out differences that lie inside placed sites first, then flatten & canonically partition into 64 thread-independent slices!
     for (size_t q = 0; q < Q; ++q) {
         auto& there = elsewhere[q];
         #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1)
@@ -1084,10 +1622,29 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
                 const size_t pi = (size_t)(it - place_raw_end.begin());
                 return pi < f1 && place_raw_beg[pi] < d.at + d.n;
             });
-            // Canonical sort of sampled differences so EM reduction is 100% independent of thread/read order!
-            std::sort(there.differences[k].begin(), there.differences[k].end(), [](const Difference& a, const Difference& b) {
-                return std::tie(a.cid, a.at, a.n, a.m, a.mol_hash, a.seq) < std::tie(b.cid, b.at, b.n, b.m, b.mol_hash, b.seq);
-            });
+        }
+        size_t tot_df = 0;
+        for (const auto& dv : there.differences) tot_df += dv.size();
+        std::vector<Difference> all_df;
+        all_df.reserve(tot_df);
+        for (auto& dv : there.differences) {
+            all_df.insert(all_df.end(), dv.begin(), dv.end());
+            std::vector<Difference>().swap(dv);
+        }
+        par_sort_det(all_df, [](const Difference& a, const Difference& b) {
+            if (a.cid != b.cid) return a.cid < b.cid;
+            if (a.at != b.at) return a.at < b.at;
+            if (a.n != b.n) return a.n < b.n;
+            if (a.m != b.m) return a.m < b.m;
+            const int cmp = std::memcmp(a.seq.data(), b.seq.data(), a.m);
+            if (cmp != 0) return cmp < 0;
+            return a.mol_hash < b.mol_hash;
+        });
+        constexpr size_t kDiffSlices = 64u;
+        there.differences.assign(kDiffSlices, {});
+        for (size_t s = 0; s < kDiffSlices; ++s) {
+            const size_t b0 = (s * tot_df) / kDiffSlices, b1 = ((s + 1u) * tot_df) / kDiffSlices;
+            there.differences[s].assign(all_df.begin() + (ptrdiff_t)b0, all_df.begin() + (ptrdiff_t)b1);
         }
     }
 
@@ -1095,7 +1652,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
     mol_hashes.reserve(shown.size() / 8u + 1024u);
     for (const auto& r : shown) mol_hashes.push_back(r.mol_hash);
     for (size_t q = 0; q < Q; ++q) for (const auto& dv : elsewhere[q].differences) for (const auto& d : dv) if (d.mol_hash != 0) mol_hashes.push_back(d.mol_hash);
-    std::sort(mol_hashes.begin(), mol_hashes.end());
+    par_sort_det(mol_hashes, std::less<uint64_t>{});
     mol_hashes.erase(std::unique(mol_hashes.begin(), mol_hashes.end()), mol_hashes.end());
     auto mol_id_of = [&](uint64_t h) noexcept -> uint32_t {
         return (uint32_t)(std::lower_bound(mol_hashes.begin(), mol_hashes.end(), h) - mol_hashes.begin());
@@ -1106,7 +1663,7 @@ inline size_t settle_on_shown_versions(std::vector<ContigT>& contigs, const std:
         }
     }
 
-    std::sort(shown.begin(), shown.end(), [&](const auto& a, const auto& b) {
+    par_sort_det(shown, [&](const auto& a, const auto& b) {
         if (a.place != b.place) return a.place < b.place;
         if (a.kind != b.kind) return a.kind < b.kind;
         const std::string_view sa = seq_of(a), sb = seq_of(b);

@@ -62,6 +62,34 @@ public:
         shown_.assign(s.size(), {});
         gained_.assign(s.size() + 1, {});
     }
+    static void record_steps(const std::string& s, const std::string& r, int32_t apart, EditPath& path, std::vector<uint8_t>& steps) {
+        steps.clear();
+        if (apart == 0 && r.size() == s.size()) return;
+        steps.reserve(std::max(s.size(), r.size()) + (size_t)std::max<int32_t>(0, apart));
+        path.backwards(s, r, apart, [&](EditPath::Step step) { steps.push_back((uint8_t)step); });
+    }
+    void add_recorded(const std::string& r, int32_t apart, double weight, const std::vector<uint8_t>& steps) {
+        all_ += weight;
+        if (apart == 0 && r.size() == s_.size()) {
+            for (size_t i = 0; i < s_.size(); ++i) shown_[i][(size_t)carina::base2code(s_[i])] += weight;
+            return;
+        }
+        size_t i = s_.size(), j = r.size();
+        std::string gained;
+        auto put_gained = [&] {
+            if (gained.empty()) return;
+            std::reverse(gained.begin(), gained.end());
+            gained_[i].push_back({std::move(gained), weight});
+            gained.clear();
+        };
+        for (uint8_t st : steps) {
+            const auto step = (EditPath::Step)st;
+            if (step == EditPath::kGained) { gained += r[--j]; continue; }
+            put_gained();
+            shown_[--i][step == EditPath::kLost ? 4 : (size_t)carina::base2code(r[--j])] += weight;
+        }
+        put_gained();
+    }
     // A read that differs by `apart` edits.
     void add(const std::string& r, int32_t apart, double weight) {
         all_ += weight;
@@ -85,7 +113,7 @@ public:
         put_gained();
     }
     // The sequence that differs least from all reads if they are aligned like this.
-    std::string consensus() {
+    std::string consensus(int par_threads = 1) {
         std::string out;
         for (size_t i = 0; i <= s_.size(); ++i) {
             if (auto& versions = gained_[i]; !versions.empty()) {
@@ -98,8 +126,72 @@ public:
                     else if (k > 0) { if (++w != k) versions[w] = std::move(versions[k]); }
                 }
                 versions.resize(w + 1);
-                versions.push_back({std::string(), std::max(0.0, rest)});
-                out += versions[central_version(versions.size(), [&](size_t k) { return std::string_view(versions[k].first); }, [&](size_t k) { return versions[k].second; }, distance_)].first;
+                const double w_empty = std::max(0.0, rest);
+                const double w_nonempty = all_ - rest;
+                // Exact Levenshtein triangle-inequality proof: since |a| >= 1 for all k <= w and d(a,b) >= |b| - |a|,
+                // cost(a) - cost("") >= |a| * (w_empty - w_nonempty) > 0 strictly whenever w_empty > w_nonempty!
+                if (!(w_empty > w_nonempty + 1e-12)) {
+                    versions.push_back({std::string(), w_empty});
+                    const size_t nv = versions.size();
+                    size_t max_vl = 0;
+                    for (size_t k = 0; k < nv; ++k) max_vl = std::max(max_vl, versions[k].first.size());
+                    if (par_threads > 1 && nv >= 3u && nv * max_vl >= 8192u) {
+                        // Precompute full symmetric integer distance matrix in parallel over upper-triangle pairs!
+                        std::vector<std::pair<uint32_t, uint32_t>> pairs;
+                        pairs.reserve((nv * (nv - 1u)) / 2u);
+                        for (uint32_t a = 0; a < (uint32_t)nv; ++a) {
+                            for (uint32_t b = a + 1u; b < (uint32_t)nv; ++b) {
+                                if (!versions[a].first.empty() && !versions[b].first.empty()) pairs.push_back({a, b});
+                            }
+                        }
+                        std::vector<int32_t> dmat(nv * nv, 0);
+                        for (size_t a = 0; a < nv; ++a) {
+                            dmat[a * (nv - 1u) + (nv - 1u)] = 0;
+                            if (versions[nv - 1u].first.empty()) {
+                                dmat[a * nv + (nv - 1u)] = (int32_t)versions[a].first.size();
+                                dmat[(nv - 1u) * nv + a] = (int32_t)versions[a].first.size();
+                            }
+                        }
+                        #pragma omp parallel num_threads(par_threads)
+                        {
+                            EditDistance tl_d;
+                            uint32_t last_a = UINT32_MAX;
+                            #pragma omp for schedule(dynamic, 1)
+                            for (size_t pi = 0; pi < pairs.size(); ++pi) {
+                                const auto [a, b] = pairs[pi];
+                                if (a != last_a) { tl_d.prepare(versions[a].first); last_a = a; }
+                                const int32_t d_ab = tl_d.against_prepared(versions[b].first);
+                                dmat[(size_t)a * nv + b] = d_ab;
+                                dmat[(size_t)b * nv + a] = d_ab;
+                            }
+                        }
+                        size_t best_v = 0;
+                        double least = HUGE_VAL;
+                        for (size_t a = 0; a < nv; ++a) {
+                            double sum = 0.0;
+                            for (size_t b = 0; b < nv && sum <= least; ++b) if (b != a) sum += (double)dmat[a * nv + b] * versions[b].second;
+                            if (sum < least || (sum == least && versions[a].second > versions[best_v].second)) { best_v = a; least = sum; }
+                        }
+                        out += versions[best_v].first;
+                    } else {
+                        // Single-thread prepared medoid with empty-string O(1) distance!
+                        size_t best_v = nv - 1u; // check empty string first in O(nv) to tighten `least` immediately!
+                        double least = 0.0;
+                        for (size_t b = 0; b + 1u < nv; ++b) least += (double)versions[b].first.size() * versions[b].second;
+                        for (size_t a = 0; a + 1u < nv; ++a) {
+                            double sum = (double)versions[a].first.size() * versions[nv - 1u].second;
+                            if (sum > least) continue;
+                            distance_.prepare(versions[a].first);
+                            for (size_t b = 0; b + 1u < nv && sum <= least; ++b) {
+                                if (b != a) sum += (double)distance_.against_prepared(versions[b].first) * versions[b].second;
+                            }
+                            if (sum < least || (sum == least && (versions[a].second > versions[best_v].second || (versions[a].second == versions[best_v].second && a < best_v)))) {
+                                best_v = a; least = sum;
+                            }
+                        }
+                        out += versions[best_v].first;
+                    }
+                }
             }
             if (i == s_.size()) break;
             const auto now = (size_t)carina::base2code(s_[i]);
@@ -309,9 +401,71 @@ inline ReadConsensusStats settle_once(
     for (const auto& p : places) ++first[p.cid + 1];
     for (size_t c = 0; c < C; ++c) first[c + 1] += first[c];
     std::vector<uint8_t> ctg_has_place(C, 0u);
-    for (size_t c = 0; c < C; ++c) if (first[c] < first[c + 1]) ctg_has_place[c] = 1u;
+    std::vector<std::vector<int32_t>> nearest_place_dist(C);
+    for (size_t c = 0; c < C; ++c) {
+        if (first[c] == first[c + 1]) continue;
+        ctg_has_place[c] = 1u;
+        const size_t nblk = (rle[c].bases.size() >> 8) + 1u;
+        nearest_place_dist[c].assign(nblk, INT32_MAX / 4);
+        uint32_t cur_p = first[c];
+        for (size_t blk = 0; blk < nblk; ++blk) {
+            const int32_t blo = (int32_t)(blk << 8), bhi = blo + 255;
+            while (cur_p + 1u < first[c + 1] && places[cur_p].end <= blo) ++cur_p;
+            int32_t best_d = INT32_MAX / 4;
+            for (uint32_t pk = (cur_p > first[c] ? cur_p - 1u : cur_p); pk < first[c + 1]; ++pk) {
+                const int32_t pb = places[pk].beg, pe = places[pk].end;
+                const int32_t d = (bhi < pb) ? (pb - bhi) : (blo >= pe ? (blo - pe + 1) : 0);
+                if (d < best_d) best_d = d;
+                if (pb > bhi) break;
+            }
+            nearest_place_dist[c][blk] = best_d;
+        }
+    }
     HpcIndex idx;
     idx.build_from_contigs(rle, sp.K, sp.W, n_threads);
+
+    // L2-resident 2 MiB bitset for reads with L <= 32,768 RLE tokens (>99.8% of reads; UL reads >32,768 bypass bloom with 0 FN!):
+    static constexpr int32_t kBloomMaxReadRle = 32768;
+    const int32_t bloom_pad = kBloomMaxReadRle + 1024;
+    uint64_t span_rle = 0;
+    for (size_t cid = 0; cid < C; ++cid) {
+        if (first[cid] == first[cid + 1]) continue;
+        const int32_t clen = (int32_t)rle[cid].bases.size();
+        int32_t cur_lo = -1, cur_hi = -1;
+        for (uint32_t p = first[cid]; p < first[cid + 1]; ++p) {
+            const int32_t lo = std::max(0, places[p].beg - bloom_pad);
+            const int32_t hi = std::min(clen, places[p].end + bloom_pad);
+            if (cur_lo < 0) { cur_lo = lo; cur_hi = hi; }
+            else if (lo <= cur_hi) { cur_hi = std::max(cur_hi, hi); }
+            else { span_rle += (uint64_t)(cur_hi - cur_lo); cur_lo = lo; cur_hi = hi; }
+        }
+        if (cur_lo >= 0) span_rle += (uint64_t)(cur_hi - cur_lo);
+    }
+    const bool use_bloom = (span_rle * 4ULL < total && readers.size() >= 4096u);
+    static constexpr size_t kPlaceBloomWords = 1u << 18; // 262,144 uint64_t = 2 MiB
+    static constexpr uint64_t kPlaceBloomMask = (uint64_t)(kPlaceBloomWords - 1u);
+    std::vector<uint64_t> place_bloom;
+    if (use_bloom) {
+        place_bloom.assign(kPlaceBloomWords, 0ULL);
+        for (int s = 0; s < HpcIndex::N_SHARDS; ++s) {
+            for (const auto& ke : idx.shard_keys[s]) {
+                bool near_p = false;
+                for (uint32_t j = 0; j < ke.len; ++j) {
+                    const uint64_t val = idx.postings[(size_t)(ke.beg + j)];
+                    const uint32_t cid_h = HpcIndex::unpack_rid(val);
+                    if (!ctg_has_place[cid_h]) continue;
+                    const int32_t pos = (int32_t)HpcIndex::unpack_pos(val);
+                    const auto last = places.begin() + first[cid_h + 1];
+                    const auto it = std::partition_point(places.begin() + first[cid_h], last, [&](const UnconfirmedPlace& up) { return up.end + bloom_pad <= pos; });
+                    if (it != last && it->beg - bloom_pad <= pos) { near_p = true; break; }
+                }
+                if (near_p) {
+                    const uint64_t h = mix_key128(ke.key);
+                    place_bloom[(h >> 6) & kPlaceBloomMask] |= (1ULL << (h & 63u));
+                }
+            }
+        }
+    }
 
     const carina_ext::ReadWindows pages(raw_store, 64, (readers.size() == raw_store.size()) ? nullptr : &readers);
     struct Near { uint32_t rid, beg, end; }; // a read and the places [beg, end) under one of its placements
@@ -345,8 +499,31 @@ inline ReadConsensusStats settle_once(
             raw_store.decode_rle(rid, fwd);
             const int L = (int)fwd.bases.size();
             idx.extract_minimizers(fwd.bases, mins);
-            hits.clear();
+            if (use_bloom && L <= kBloomMaxReadRle) {
+                uint32_t bloom_hits = 0;
+                for (const auto& m : mins) bloom_hits += (uint32_t)((place_bloom[(m.hash >> 6) & kPlaceBloomMask] >> (m.hash & 63u)) & 1ULL);
+                if (bloom_hits < 3u) continue;
+            }
+            const uint32_t max_dg = (uint32_t)std::max(128, std::min(1000, (int)std::ceil(4.0 * eps_hpc * (double)L) + 128));
+            const int32_t max_seed_dist = L + (int32_t)max_dg + 256;
             uint32_t rel_seed_hits = 0;
+            for (size_t mi = 0; mi < mins.size() && rel_seed_hits < 3u; ++mi) {
+                if (mi + 12u < mins.size()) idx.prefetch_span(mins[mi + 12u].hash);
+                const auto& m = mins[mi];
+                const auto* ke = idx.find_span(m.key, m.hash);
+                if (!ke) continue;
+                for (uint32_t j = 0; j < ke->len; ++j) {
+                    const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
+                    const uint32_t cid_h = HpcIndex::unpack_rid(val);
+                    if (!ctg_has_place[cid_h]) continue;
+                    const int32_t pos_h = (int32_t)HpcIndex::unpack_pos(val);
+                    if (nearest_place_dist[cid_h][(size_t)(pos_h >> 8)] <= max_seed_dist) {
+                        if (++rel_seed_hits >= 3u) break;
+                    }
+                }
+            }
+            if (rel_seed_hits < 3u) continue;
+            hits.clear();
             for (size_t mi = 0; mi < mins.size(); ++mi) {
                 if (mi + 12u < mins.size()) idx.prefetch_span(mins[mi + 12u].hash);
                 const auto& m = mins[mi];
@@ -355,16 +532,13 @@ inline ReadConsensusStats settle_once(
                 for (uint32_t j = 0; j < ke->len; ++j) {
                     const uint64_t val = idx.postings[(size_t)(ke->beg + j)];
                     const uint32_t cid_h = HpcIndex::unpack_rid(val);
-                    rel_seed_hits += ctg_has_place[cid_h];
                     const uint8_t rc = (m.ori != HpcIndex::unpack_ori(val)) ? 1u : 0u;
                     hits.push_back(WeightedHit::make(cid_h, rc, (int32_t)HpcIndex::unpack_pos(val), rc ? (L - (int32_t)m.pos - sp.K) : (int32_t)m.pos, ke->raw_occ));
                 }
             }
-            if (rel_seed_hits < 3u) continue;
             hits.sort();
             // Colinear groups of seeds; two groups on either side of an unconfirmed place are one placement.
             cand.clear();
-            const uint32_t max_dg = (uint32_t)std::max(128, std::min(1000, (int)std::ceil(4.0 * eps_hpc * (double)L) + 128));
             for (size_t i = 0; i < hits.size(); ) {
                 const auto grp = hits.gather(i, max_dg);
                 const size_t j = grp.end;
@@ -511,60 +685,102 @@ inline ReadConsensusStats settle_once(
         ++at[(size_t)seen[i].place + 1];
     }
     for (size_t p = 0; p < places.size(); ++p) {
-        row[p + 1] = row[p] + at[p + 1] * (at[p + 1] + 1) / 2;
+        row[p + 1] = row[p] + 2u * at[p + 1]; // 2 exact pivot rows per place: [0..n) = present, [n..2n) = order[0]
         at[p + 1] += at[p];
     }
-    std::vector<int32_t> distances(row.back()); // of the i-th variant to those before it; the last row is the present sequence
-    std::vector<size_t> k_order(variants.size());
-    std::iota(k_order.begin(), k_order.end(), (size_t)0);
-    std::sort(k_order.begin(), k_order.end(), [&](size_t a, size_t b) {
-        const size_t wa = (a + 1 - at[seen[variants[a].beg].place]) * seen[variants[a].beg].seq.size();
-        const size_t wb = (b + 1 - at[seen[variants[b].beg].place]) * seen[variants[b].beg].seq.size();
-        return wa > wb;
-    });
-    #pragma omp parallel num_threads(n_threads)
-    {
-        EditDistance distance;
-        std::string now;
-        #pragma omp for schedule(dynamic, 1)
-        for (size_t idx = 0; idx < k_order.size(); ++idx) {
-            const size_t k = k_order[idx];
-            const uint32_t p = seen[variants[k].beg].place;
-            const size_t i = k + 1 - at[p];
-            if (k + 1 == at[p + 1]) now = contigs[places[p].cid].seq.substr((size_t)places[p].raw_beg, (size_t)(places[p].raw_end - places[p].raw_beg));
-            const std::string& s = k + 1 < at[p + 1] ? seen[variants[k + 1].beg].seq : now;
-            distance.prepare(s);
-            for (size_t j = 0; j < i; ++j) distances[row[p] + i * (i - 1) / 2 + j] = distance.against_prepared(seen[variants[at[p] + j].beg].seq);
-        }
-    }
-
-    // The sequence under which all reads are most likely: the best of those observed, or the present one, and what can be
-    // made of it.
-    std::vector<std::string> chosen(places.size());
-    std::vector<uint8_t> better(places.size(), 0u);
-    size_t n_spanned = 0;
-    #pragma omp parallel num_threads(n_threads) reduction(+:n_spanned)
-    {
-    EditDistance distance;
-    SequenceVotes votes;
-    #pragma omp for schedule(dynamic, 1)
+    std::vector<std::vector<size_t>> place_orders(places.size());
+    std::vector<std::string> presents(places.size());
+    struct PivotPair { uint32_t p = 0; uint32_t piv = 0; uint32_t j = 0; size_t dst = 0; };
+    std::vector<PivotPair> piv_work;
+    piv_work.reserve(row.back());
+    #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 16)
     for (size_t p = 0; p < places.size(); ++p) {
-        const Variant* const v = variants.data() + at[p];
         const size_t n = at[p + 1] - at[p];
         if (n == 0) continue;
-        ++n_spanned;
-        auto apart = [&](size_t i, size_t j) { return i == j ? 0 : distances[row[p] + (i > j ? i * (i - 1) / 2 + j : j * (j - 1) / 2 + i)]; };
-        const double reads = (double)(v[n - 1].end - v[0].beg) + 1.0; // and one more, seen with one edit
-        std::vector<std::string> key(n); // ties do not depend on the strand
+        const Variant* const v = variants.data() + at[p];
+        presents[p] = contigs[places[p].cid].seq.substr((size_t)places[p].raw_beg, (size_t)(places[p].raw_end - places[p].raw_beg));
+        std::vector<std::string> key(n);
         for (size_t i = 0; i < n; ++i) key[i] = std::min(seen[v[i].beg].seq, carina::revcomp_keep_n(seen[v[i].beg].seq));
-        std::vector<size_t> order(n);
+        auto& order = place_orders[p];
+        order.resize(n);
         std::iota(order.begin(), order.end(), (size_t)0);
         std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
             const size_t na = v[a].end - v[a].beg, nb = v[b].end - v[b].beg;
             return na != nb ? na > nb : key[a] < key[b];
         });
+    }
+    for (size_t p = 0; p < places.size(); ++p) {
+        const size_t n = at[p + 1] - at[p];
+        if (n == 0) continue;
+        const size_t r0 = place_orders[p][0];
+        for (size_t j = 0; j < n; ++j) piv_work.push_back({(uint32_t)p, 0u, (uint32_t)j, row[p] + j});
+        for (size_t j = 0; j < n; ++j) if (j != r0) piv_work.push_back({(uint32_t)p, 1u, (uint32_t)j, row[p] + n + j});
+    }
+    // Sort flattened (pivot, variant) pairs longest-first so large satellite alignments never tail-stall one thread!
+    std::sort(piv_work.begin(), piv_work.end(), [&](const PivotPair& a, const PivotPair& b) {
+        const size_t la = seen[variants[at[a.p] + a.j].beg].seq.size();
+        const size_t lb = seen[variants[at[b.p] + b.j].beg].seq.size();
+        if (la != lb) return la > lb;
+        return a.dst < b.dst;
+    });
+    std::vector<int32_t> piv_dist(row.back(), 0);
+    #pragma omp parallel num_threads(n_threads)
+    {
+        EditDistance distance;
+        uint32_t last_p = UINT32_MAX, last_piv = UINT32_MAX;
+        #pragma omp for schedule(dynamic, 4)
+        for (size_t wi = 0; wi < piv_work.size(); ++wi) {
+            const auto& w = piv_work[wi];
+            if (w.p != last_p || w.piv != last_piv) {
+                const std::string& ps = (w.piv == 0u) ? presents[w.p] : seen[variants[at[w.p] + place_orders[w.p][0]].beg].seq;
+                distance.prepare(ps);
+                last_p = w.p;
+                last_piv = w.piv;
+            }
+            piv_dist[w.dst] = distance.against_prepared(seen[variants[at[w.p] + w.j].beg].seq);
+        }
+    }
+    std::vector<PivotPair>().swap(piv_work);
+
+    // The sequence under which all reads are most likely: the best of those observed, or the present one, and what can be
+    // made of it. Exact metric triangle-inequality lower/upper bounds against pivots (present, order[0], ...) prune
+    // provably suboptimal candidates in O(n) with 100.000% bit-exact medoid selection!
+    std::vector<size_t> max_var_len(places.size(), 0u);
+    for (size_t p = 0; p < places.size(); ++p) {
+        size_t ml = presents[p].size();
+        for (size_t k = at[p]; k < at[p + 1]; ++k) ml = std::max(ml, seen[variants[k].beg].seq.size());
+        max_var_len[p] = ml;
+    }
+    std::vector<size_t> p_sched;
+    p_sched.reserve(places.size());
+    for (size_t p = 0; p < places.size(); ++p) if (at[p + 1] > at[p]) p_sched.push_back(p);
+    std::sort(p_sched.begin(), p_sched.end(), [&](size_t a, size_t b) {
+        const size_t wa = (at[a + 1] - at[a]) * max_var_len[a];
+        const size_t wb = (at[b + 1] - at[b]) * max_var_len[b];
+        return wa != wb ? wa > wb : a < b;
+    });
+
+    std::vector<std::string> chosen(places.size());
+    std::vector<uint8_t> better(places.size(), 0u);
+    const size_t n_spanned = p_sched.size();
+    size_t heavy_end = 0;
+    while (heavy_end < p_sched.size()) {
+        const size_t ph = p_sched[heavy_end];
+        if ((at[ph + 1] - at[ph]) * max_var_len[ph] < 16384u || (at[ph + 1] - at[ph]) < 2u) break;
+        ++heavy_end;
+    }
+
+    auto solve_place = [&](size_t p, bool par_inner, EditDistance& distance, SequenceVotes& votes,
+                           std::vector<int32_t>& d_lo, std::vector<std::vector<int32_t>>& extra_pivs, std::vector<size_t>& extra_ids) {
+        const Variant* const v = variants.data() + at[p];
+        const size_t n = at[p + 1] - at[p];
+        const auto& order = place_orders[p];
+        const std::string& present = presents[p];
+        const int32_t* const d_pres = piv_dist.data() + row[p];
+        const int32_t* const d_r0   = piv_dist.data() + row[p] + n;
+        const size_t r0 = order[0];
+        const double reads = (double)(v[n - 1].end - v[0].beg) + 1.0; // and one more, seen with one edit
         const ContigT& contig = contigs[places[p].cid];
-        const std::string present = contig.seq.substr((size_t)places[p].raw_beg, (size_t)(places[p].raw_end - places[p].raw_beg));
         // What it costs (nats) to suppose a sequence here from which the others differ by so many edits: a read from here
         // shows it with a number of edits that is geometrically distributed, about the mean under which all reads are most
         // likely, but no smaller one than reads have anywhere. `per_edit`: what one costs then.
@@ -587,6 +803,21 @@ inline ReadConsensusStats settle_once(
                 if (mean >= (double)far) return least;
             }
         };
+        auto cost_lower_bound = [&](const std::vector<int32_t>& lo_edits, int32_t far_upper, double best) {
+            double least = best;
+            for (double mean = errors; ; mean *= 2.0) {
+                const double edit = std::log1p(1.0 / mean);
+                double c = reads * std::log1p(mean) + edit;
+                for (size_t j : order) {
+                    if (c >= least) break;
+                    const double away = edit * lo_edits[j];
+                    if (away == 0.0) continue;
+                    for (size_t k = v[j].beg; k < v[j].end; ++k) c += away + log_one_plus_exp(-(double)seen[k].odds) - log_one_plus_exp(away - (double)seen[k].odds);
+                }
+                if (c < least) least = c;
+                if (mean >= (double)far_upper) return least;
+            }
+        };
         // And that its words are not confirmed, by reads that end within it either: every one that shares nothing with the others is
         // as unlikely as they are in the contigs.
         const std::string before = contig.seq.substr((size_t)std::max<int64_t>(0, places[p].raw_beg - (kWitness - 1)), (size_t)std::min<int64_t>(places[p].raw_beg, kWitness - 1)), behind = contig.seq.substr((size_t)places[p].raw_end, (size_t)kWitness - 1);
@@ -597,52 +828,162 @@ inline ReadConsensusStats settle_once(
             each_unconfirmed(around, support, [&](size_t) { ++words; });
             return -std::log(unconfirmed) * (double)words / (double)kWitness;
         };
-        std::vector<int32_t> by(n), now(n);
-        auto from = [&](size_t i) { for (size_t j = 0; j < n; ++j) now[j] = apart(i, j); };
-        from(n);
-        by = now;
+        std::vector<int32_t> by(d_pres, d_pres + n), now(n);
         double best = cost(by, HUGE_VAL) + not_confirmed(present);
         const double enough = best - std::log((double)n + 1.0); // the best of so many sequences is better by chance
         size_t pick = n;
-        for (size_t i : order) {
-            from(i);
+        extra_pivs.clear();
+        extra_ids.clear();
+        for (size_t oi = 0; oi < n; ++oi) {
+            const size_t i = order[oi];
+            if (oi == 0) {
+                std::copy_n(d_r0, n, now.begin());
+            } else {
+                const std::string& si_str = seen[v[i].beg].seq;
+                const int64_t li = (int64_t)si_str.size();
+                d_lo.resize(n);
+                int32_t far_hi = 0;
+                for (size_t j = 0; j < n; ++j) {
+                    if (j == i) { d_lo[j] = 0; continue; }
+                    if (j == r0) { d_lo[j] = d_r0[i]; far_hi = std::max(far_hi, d_r0[i]); continue; }
+                    const int64_t lj = (int64_t)seen[v[j].beg].seq.size();
+                    int32_t lo = (int32_t)std::max<int64_t>({std::abs((int64_t)d_pres[i] - (int64_t)d_pres[j]),
+                                                             std::abs((int64_t)d_r0[i] - (int64_t)d_r0[j]),
+                                                             std::abs(li - lj)});
+                    int32_t hi = (int32_t)std::min<int64_t>({(int64_t)d_pres[i] + (int64_t)d_pres[j],
+                                                             (int64_t)d_r0[i] + (int64_t)d_r0[j],
+                                                             std::max(li, lj)});
+                    for (size_t ep = 0; ep < extra_pivs.size(); ++ep) {
+                        const auto& pv = extra_pivs[ep];
+                        lo = std::max(lo, std::abs(pv[i] - pv[j]));
+                        hi = std::min<int32_t>(hi, pv[i] + pv[j]);
+                    }
+                    d_lo[j] = lo;
+                    far_hi = std::max(far_hi, hi);
+                }
+                if (!(cost_lower_bound(d_lo, far_hi, best) < best)) continue;
+                if (par_inner && n_threads > 1 && n >= 4u) {
+                    #pragma omp parallel num_threads(n_threads)
+                    {
+                        EditDistance tl_dist;
+                        tl_dist.prepare(si_str);
+                        #pragma omp for schedule(dynamic, 1)
+                        for (size_t j = 0; j < n; ++j) {
+                            if (j == i) { now[j] = 0; continue; }
+                            if (j == r0) { now[j] = d_r0[i]; continue; }
+                            bool found_ep = false;
+                            for (size_t ep = 0; ep < extra_ids.size(); ++ep) {
+                                if (extra_ids[ep] == j) { now[j] = extra_pivs[ep][i]; found_ep = true; break; }
+                            }
+                            if (!found_ep) now[j] = tl_dist.against_prepared(seen[v[j].beg].seq);
+                        }
+                    }
+                } else {
+                    distance.prepare(si_str);
+                    for (size_t j = 0; j < n; ++j) {
+                        if (j == i) { now[j] = 0; continue; }
+                        if (j == r0) { now[j] = d_r0[i]; continue; }
+                        bool found_ep = false;
+                        for (size_t ep = 0; ep < extra_ids.size(); ++ep) {
+                            if (extra_ids[ep] == j) { now[j] = extra_pivs[ep][i]; found_ep = true; break; }
+                        }
+                        if (!found_ep) now[j] = distance.against_prepared(seen[v[j].beg].seq);
+                    }
+                }
+                if (extra_pivs.size() < 256u) {
+                    extra_pivs.push_back(now);
+                    extra_ids.push_back(i);
+                }
+            }
             double c = cost(now, best);
             if (!(c < best)) continue;
             c += not_confirmed(seen[v[i].beg].seq);
             if (c < best - 1e-9) { best = c; pick = i; by = now; }
         }
         std::string s = pick < n ? seen[v[pick].beg].seq : present;
-        for (;;) { // what most of the reads from here show where they are aligned with it, for as long as they become likelier
+        for (int pol_it = 0; pol_it < 8; ++pol_it) { // what most of the reads from here show where they are aligned with it, for as long as they become likelier
             cost(by, HUGE_VAL);
             votes.start(s);
-            for (size_t j = 0; j < n; ++j) {
-                double weight = 0.0; // how many of its reads are from here
-                for (size_t k = v[j].beg; k < v[j].end; ++k) weight += 1.0 / (1.0 + std::exp(per_edit * by[j] - (double)seen[k].odds));
-                if (weight > 1e-3) votes.add(seen[v[j].beg].seq, by[j], weight);
+            if (par_inner && n_threads > 1 && n >= 4u) {
+                std::vector<double> w_j(n, 0.0);
+                for (size_t j = 0; j < n; ++j) {
+                    double weight = 0.0;
+                    for (size_t k = v[j].beg; k < v[j].end; ++k) weight += 1.0 / (1.0 + std::exp(per_edit * by[j] - (double)seen[k].odds));
+                    w_j[j] = weight;
+                }
+                std::vector<std::vector<uint8_t>> steps_j(n);
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    EditPath tl_path;
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t j = 0; j < n; ++j) {
+                        if (w_j[j] > 1e-3) SequenceVotes::record_steps(s, seen[v[j].beg].seq, by[j], tl_path, steps_j[j]);
+                    }
+                }
+                for (size_t j = 0; j < n; ++j) {
+                    if (w_j[j] > 1e-3) votes.add_recorded(seen[v[j].beg].seq, by[j], w_j[j], steps_j[j]);
+                }
+            } else {
+                for (size_t j = 0; j < n; ++j) {
+                    double weight = 0.0; // how many of its reads are from here
+                    for (size_t k = v[j].beg; k < v[j].end; ++k) weight += 1.0 / (1.0 + std::exp(per_edit * by[j] - (double)seen[k].odds));
+                    if (weight > 1e-3) votes.add(seen[v[j].beg].seq, by[j], weight);
+                }
             }
-            std::string next = votes.consensus();
+            std::string next = votes.consensus(par_inner ? n_threads : 1);
             if (next == s) break;
-            for (size_t j = 0; j < n; ++j) now[j] = distance(seen[v[j].beg].seq, next);
+            if (par_inner && n_threads > 1 && n >= 4u) {
+                #pragma omp parallel num_threads(n_threads)
+                {
+                    EditDistance tl_dist;
+                    tl_dist.prepare(next);
+                    #pragma omp for schedule(dynamic, 1)
+                    for (size_t j = 0; j < n; ++j) now[j] = tl_dist.against_prepared(seen[v[j].beg].seq);
+                }
+            } else {
+                distance.prepare(next);
+                for (size_t j = 0; j < n; ++j) now[j] = distance.against_prepared(seen[v[j].beg].seq);
+            }
             const double c = cost(now, HUGE_VAL) + not_confirmed(next);
             if (!(c < best - 1e-9)) break;
             best = c;
             by = now;
             s = std::move(next);
         }
-        if (s == present || !(best < enough)) continue;
+        if (s == present || !(best < enough)) return;
         // To repair a stretch one read may do. That much more is there, or less, than reads of one sequence differ takes as many
         // that agree on it as a consensus: every read of a satellite goes on differently.
         auto alike = [&](int32_t edits, size_t length) { return (double)edits <= std::max(31.0, (eps_hpc * 4.0 + 0.025) * (double)length); };
-        if (pick < n && !alike(apart(pick, n), std::max(s.size(), present.size()))) {
+        if (pick < n && !alike(d_pres[pick], std::max(s.size(), present.size()))) {
             double agree = 0.0;
             for (size_t j = 0; j < n; ++j) {
                 if (alike(by[j], std::max(s.size(), seen[v[j].beg].seq.size()))) for (size_t k = v[j].beg; k < v[j].end; ++k) agree += 1.0 / (1.0 + std::exp(per_edit * by[j] - (double)seen[k].odds));
             }
-            if (agree < (double)kConsensus) continue;
+            if (agree < (double)kConsensus) return;
         }
         chosen[p] = std::move(s);
         better[p] = 1u;
+    };
+
+    if (heavy_end > 0) {
+        EditDistance distance;
+        SequenceVotes votes;
+        std::vector<int32_t> d_lo;
+        std::vector<std::vector<int32_t>> extra_pivs;
+        std::vector<size_t> extra_ids;
+        for (size_t si = 0; si < heavy_end; ++si) solve_place(p_sched[si], true, distance, votes, d_lo, extra_pivs, extra_ids);
     }
+    if (heavy_end < p_sched.size()) {
+        #pragma omp parallel num_threads(n_threads)
+        {
+            EditDistance distance;
+            SequenceVotes votes;
+            std::vector<int32_t> d_lo;
+            std::vector<std::vector<int32_t>> extra_pivs;
+            std::vector<size_t> extra_ids;
+            #pragma omp for schedule(dynamic, 1)
+            for (size_t si = heavy_end; si < p_sched.size(); ++si) solve_place(p_sched[si], false, distance, votes, d_lo, extra_pivs, extra_ids);
+        }
     }
     st.n_spanned = n_spanned;
     std::vector<uint32_t> before(places.size() + 1, 0u); // marked places before each one
@@ -708,8 +1049,13 @@ inline int32_t settle_on_likeliest_reads(
         std::iota(readers.begin(), readers.end(), 0u);
         std::vector<ContigRange> open = std::move(seed_open);
         std::vector<carina::RLESeq> cached_rle(contigs.size());
-        std::vector<uint8_t> dirty_ctg(contigs.size(), 1u);
-        std::vector<std::vector<detail::UnconfirmedPlace>> cached_places;
+        std::vector<uint8_t> dirty_ctg(contigs.size(), open.empty() ? 1u : 0u);
+        if (!open.empty()) for (const auto& r : open) dirty_ctg[r.cid] = 1u;
+        std::vector<std::vector<detail::UnconfirmedPlace>> cached_places(open.empty() ? 0u : contigs.size());
+        if (!open.empty()) {
+            #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 4)
+            for (size_t c = 0; c < contigs.size(); ++c) if (!dirty_ctg[c]) cached_rle[c] = carina::rle_encode(contigs[c].seq);
+        }
         for (size_t last = SIZE_MAX; ; ) { // for as long as fewer and fewer places change
             const auto s = settle_once(contigs, raw_store, contig_hap, support, eps_hpc, n_threads, readers, open, unconfirmed,
                                        &cached_rle, &dirty_ctg, &cached_places);

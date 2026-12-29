@@ -80,7 +80,7 @@ public:
         if (a_len == 0) return (int)b_word.size();
         if (b_word.empty()) return (int)a_len;
         const size_t words = (a_len + 63u) / 64u;
-        if (prep_dna_ && words >= 10u) {
+        if (prep_dna_ && words >= 3u) {
             const int d = by_doubling_band_prepared(b_word, (int64_t)a_len, prep_same_.data() + w0, prep_W_);
             if (d >= 0) return d;
         }
@@ -318,6 +318,7 @@ private:
         down_.assign(W, 0ULL);
         if (zero_.size() < W) zero_.assign(W, 0ULL);
         const uint64_t last = 1ULL << ((n - 1) & 63);
+        const uint64_t last_mask = (n & 63u) ? ((1ULL << (n & 63u)) - 1ULL) : ~0ULL;
         int d = (int)n;
         for (const char c : b) {
             const uint64_t* eq;
@@ -329,8 +330,9 @@ private:
             }
             uint64_t up_in = 1ULL, down_in = 0ULL;
             for (size_t w = 0; w < W; ++w) {
-                const uint64_t pv = up_[w], mv = down_[w], e = eq[w] | down_in;
-                const uint64_t xv = eq[w] | mv, xh = (((e & pv) + pv) ^ pv) | e;
+                const uint64_t eq_w = (w + 1 == W) ? (eq[w] & last_mask) : eq[w];
+                const uint64_t pv = up_[w], mv = down_[w], e = eq_w | down_in;
+                const uint64_t xv = eq_w | mv, xh = (((e & pv) + pv) ^ pv) | e;
                 uint64_t ph = mv | ~(xh | pv), mh = pv & xh;
                 if (w + 1 == W) d += (ph & last ? 1 : 0) - (mh & last ? 1 : 0);
                 const uint64_t up_out = ph >> 63, down_out = mh >> 63;
@@ -379,13 +381,31 @@ class EditPath {
 public:
     enum Step { kBoth, kLost, kGained }; // a base of each, one that only the first sequence has, or only the second
 
-    explicit EditPath(size_t at_once = size_t{1} << 20) : at_once_(at_once) {} // words of a table that is kept whole
+    explicit EditPath(size_t at_once = size_t{1} << 22) : at_once_(at_once) {} // words of a table that is kept whole
 
     // Calls visit(step) from the ends to the beginnings, for sequences that differ by `apart` edits.
     template <typename Visit>
     void backwards(std::string_view a, std::string_view b, int64_t apart, const Visit& visit) {
+        // Identical right-hand suffix emits kBoth first, keeping all gaps strictly to the left (100% bit-exact!).
+        size_t suf = 0;
+        const size_t min_nm = std::min(a.size(), b.size());
+        while (suf + 8u <= min_nm) {
+            uint64_t wa, wb;
+            std::memcpy(&wa, a.data() + a.size() - suf - 8u, 8);
+            std::memcpy(&wb, b.data() + b.size() - suf - 8u, 8);
+            if (wa != wb) break;
+            suf += 8u;
+        }
+        while (suf < min_nm && a[a.size() - 1u - suf] == b[b.size() - 1u - suf]) ++suf;
+        if (suf > 0) {
+            for (size_t k = 0; k < suf; ++k) visit(kBoth);
+            a.remove_suffix(suf);
+            b.remove_suffix(suf);
+        }
         const auto n = (int64_t)a.size(), m = (int64_t)b.size();
-        const int64_t longer = m - n, spare = (apart - std::abs(longer)) / 2; // so many bases can be lost and gained in turn
+        if (n == 0) { for (int64_t j = m; j > 0; --j) visit(kGained); return; }
+        if (m == 0) { for (int64_t i = n; i > 0; --i) visit(kLost); return; }
+        const int64_t longer = m - n, spare = std::max<int64_t>(0, (apart - std::abs(longer)) / 2); // so many bases can be lost and gained in turn
         a_ = a;
         m_ = m;
         below_ = std::min<int64_t>(0, longer) - spare;

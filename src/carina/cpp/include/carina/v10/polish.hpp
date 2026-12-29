@@ -100,7 +100,8 @@ static inline uint64_t polish_contigs(
     const OvlGraph* ovl = nullptr,
     uint64_t max_group_rle = 0ULL,
     std::vector<uint8_t>* contig_flipped = nullptr,
-    const ReadKind& short_reads = {}
+    const ReadKind& short_reads = {},
+    const std::string& tmp_dir = ""
 ) {
     using namespace detail;
     (void)n_threads;
@@ -287,7 +288,9 @@ static inline uint64_t polish_contigs(
                 cidx.extract_minimizers(R_fwd.bases, mins);
 
                 chits.clear();
-                for (const auto& m : mins) {
+                for (size_t mi = 0; mi < mins.size(); ++mi) {
+                    if (mi + 12u < mins.size()) cidx.prefetch_span(mins[mi + 12u].hash);
+                    const auto& m = mins[mi];
                     const auto* ke = cidx.find_span(m.key, m.hash);
                     if (!ke) continue;
                     for (uint32_t j = 0; j < ke->len; ++j) {
@@ -666,7 +669,7 @@ static inline uint64_t polish_contigs(
     for (const auto& c : contigs) assembled_bp += c.seq.size();
     std::vector<ReadKind> kinds{{&raw_store, emp_eps_hpc, false}};
     if (short_reads.reads && !short_reads.reads->empty()) kinds.push_back(short_reads);
-    settle_on_shown_versions(contigs, kinds, contig_hap, n_threads, contig_flipped);
+    settle_on_shown_versions(contigs, kinds, contig_hap, n_threads, contig_flipped, tmp_dir);
     std::vector<const carina_ext::PackedReadStore*> witnesses;
     for (const ReadKind& kind : kinds) witnesses.push_back(kind.reads);
     const ReadSupport support = count_read_kmers(witnesses, assembled_bp, emp_eps_hpc, n_threads);

@@ -1012,7 +1012,7 @@ def test_v10_core_cpp_regressions(tmp_path: Path) -> None:
     z_lib = [f"-L{prefix / 'lib'}", f"-Wl,-rpath,{prefix / 'lib'}"] if (prefix / "lib").exists() else []
     for src_name, args in (
         ("test_v10_core_a.cpp", []), ("test_v10_core_b.cpp", ["all"]), ("test_v10_copy_flow.cpp", []), ("test_v10_range_votes.cpp", []),
-        ("test_v10_edit_band.cpp", []), ("test_v10_contact_keys.cpp", []), ("test_v10_record_stream.cpp", []), ("test_v10_compact.cpp", []), ("test_v10_read_laws.cpp", [])
+        ("test_v10_edit_band.cpp", []), ("test_v10_contact_keys.cpp", []), ("test_v10_record_stream.cpp", []), ("test_v10_compact.cpp", []), ("test_v10_read_laws.cpp", []), ("test_v10_gz_reader.cpp", [])
     ):
         src = repo_root / "tests" / src_name
         exe = tmp_path / src.stem
